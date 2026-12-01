@@ -112,7 +112,12 @@ def hub(sock_path, pidfiles):
                     pids.append(int(pf.read()))
             except (OSError, ValueError):
                 pass
-        started = started or bool(pids)
+        # `started` needs a live pid, not a readable pidfile: VMs start one
+        # after another, and a pidfile written after its VM died (or left
+        # half-written by a killed qemu) must not end the hub while the
+        # others are still coming up.
+        if any(map(_alive, pids)):
+            started = True
         if (started and not any(map(_alive, pids))) or \
                 (not started and time.time() - t0 > 120):
             os.unlink(sock_path)

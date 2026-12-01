@@ -7,8 +7,8 @@ import pytest
 
 from freeipa_env import checker
 from freeipa_env.envspec import EnvSpec
-from freeipa_env.vmbackend import (QemuBackend, VMBackendError, _qemu_pid,
-                                   _qemu_pid_ps)
+from freeipa_env.vmbackend import (QemuBackend, VMBackendError, VMHandle,
+                                   _qemu_pid, _qemu_pid_ps)
 
 PRESETS = os.path.join(os.path.dirname(__file__), '..', 'presets')
 
@@ -139,7 +139,7 @@ def test_check_host_demands_dev_kvm_only_under_kvm(monkeypatch, tmp_path):
     cfgs = [{'image': str(image), 'disk': '40G'}]
     with pytest.raises(VMBackendError, match='/dev/kvm'):
         backend(accel='kvm')._check_host(cfgs)
-    backend(accel='hvf')._check_host(cfgs)      # no kvm requirement
+    backend(accel='hvf', state_dir='/tmp/q')._check_host(cfgs)
     # the accel-conditional check is the _needs_kvm hook, not an inline test
     assert not QemuBackend({})._needs_kvm() is None
 
@@ -222,6 +222,31 @@ def test_provision_resolves_an_url_image_to_a_local_file(monkeypatch, tmp_path):
                     d['image'] = fetched
     assert os.path.isfile(cfgs[0]['image'])
     assert cfgs[0]['image'].endswith('.qcow2')
+
+
+def test_terminate_only_unlinks_this_vms_own_private_socket(tmp_path):
+    # terminate() once globbed vm*-*.sock across the whole (shared)
+    # state_dir and unlinked any whose sibling pidfile was unreadable or
+    # held a dead pid — a starting VM of a concurrent run, whose pidfile
+    # is not written yet, lost its live socket and its private network
+    # went silent. The VM's socket now lives in its own directory.
+    b = backend(state_dir=str(tmp_path / 'qemu'))
+    other = tmp_path / 'qemu' / 'freeipa-ci-other'
+    other.mkdir(parents=True)
+    (other / 'priv.sock').write_text('')       # another run's live socket
+    (other / 'hub.sock').write_text('')         # ... and its hub socket
+    mine = tmp_path / 'qemu' / 'freeipa-ci-mine'
+    mine.mkdir(parents=True)
+    for f in ('qemu.pid', 'priv.sock', 'swtpm.sock'):
+        (mine / f).write_text('')
+    handle = VMHandle(host='127.0.0.1', port=2222, id='freeipa-ci-mine',
+                      meta={'qemu': {'dir': str(mine),
+                                     'pidfile': str(mine / 'qemu.pid'),
+                                     'console': str(mine / 'console.log')}})
+    b.terminate(handle)
+    assert not (mine / 'priv.sock').exists()
+    assert (other / 'priv.sock').exists()
+    assert (other / 'hub.sock').exists()
 
 
 # ---------------------------------------------------------------- _qemu_pid()

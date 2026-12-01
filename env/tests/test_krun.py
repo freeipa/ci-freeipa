@@ -64,6 +64,45 @@ def test_the_hub_floods_each_frame_to_the_other_peers_and_exits_when_the_vms_are
     shutil.rmtree(short, ignore_errors=True)
 
 
+def test_the_hub_stays_up_for_vms_that_have_not_started_yet(tmp_path):
+    # provision() starts the VMs one after another; a pidfile that already
+    # holds a dead pid (a killed qemu, a stale file reused by a run that
+    # picked the same segment name) must not end the hub while the other
+    # VMs are still coming up — `started` needs a live pid, not merely a
+    # readable pidfile.
+    short = os.path.join(tempfile.gettempdir(),
+                         f'ci-krun-hub-{uuid.uuid4().hex[:8]}')
+    os.mkdir(short)
+    dead = tmp_path / 'vm1.pid'
+    dead.write_text('999999')            # a pid nothing owns
+    hub = os.path.join(short, 'hub.sock')
+    t = threading.Thread(target=krunproc.hub,
+                         args=(hub, [str(dead), str(tmp_path / 'vm2.pid')]),
+                         daemon=True)
+    t.start()
+    try:
+        for _ in range(100):
+            if os.path.exists(hub):
+                break
+            threading.Event().wait(0.05)
+        # vm2 has not written its pidfile yet: the hub must still be there
+        # well past the ~2 s select loop, serving frames. The hub only
+        # knows a peer once it has seen a frame from it, so b announces
+        # itself before a sends.
+        vm = subprocess.Popen(['sleep', '30'])
+        (tmp_path / 'vm2.pid').write_text(str(vm.pid))
+        a, b = (_client(short, n, hub) for n in 'ab')
+        b.send(b'hello')
+        a.send(b'frame-from-A')
+        assert b'frame-from-A' in _received(b, b'frame-from-A')
+    finally:
+        vm.kill()
+        vm.wait()
+    t.join(10)
+    assert not t.is_alive()
+    shutil.rmtree(short, ignore_errors=True)
+
+
 @pytest.mark.skipif(not (shutil.which('mkfs.vfat') and shutil.which('mcopy')),
                     reason='needs dosfstools and mtools')
 def test_the_seed_is_a_fat_image_with_the_files_cloud_init_reads(tmp_path):

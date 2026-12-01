@@ -662,7 +662,7 @@ class QemuBackend(VMBackend):
     """
     name = 'qemu'
     _VM_FILES = ('disk.qcow2', 'seed.iso', 'user-data', 'meta-data', 'qemu.pid',
-                 'swtpm.pid', 'swtpm.sock')
+                 'swtpm.pid', 'swtpm.sock', 'priv.sock')
 
     def _state_dir(self):
         return os.path.expanduser(
@@ -777,6 +777,12 @@ class QemuBackend(VMBackend):
             if not os.path.isfile(OVMF_CODE):
                 raise VMBackendError(f'{self.name} backend: vm.tpm boots with UEFI '
                                      f'and needs {OVMF_CODE} (dnf install edk2-ovmf)')
+        if not MCAST_OK and \
+                len(os.path.join(self._state_dir(), 'freeipa-ci-0123456789',
+                                 'hub.sock')) >= 104:
+            raise VMBackendError(
+                f'{self.name} backend: vm.state_dir is too long for the private '
+                'network\'s unix socket paths; set a shorter vm.state_dir')
 
     def _pubkeys(self):
         """(authorized public key texts, private key for ssh or None)."""
@@ -920,10 +926,10 @@ class QemuBackend(VMBackend):
             pass
         shutil.rmtree(os.path.join(vmdir, 'tpm'), ignore_errors=True)
 
-    def _start(self, keys, key, net, seg, c):
-        vm_id = f'freeipa-ci-{uuid.uuid4().hex[:10]}'
+    def _start(self, keys, key, net, c):
+        vm_id = c.get('vm_id') or f'freeipa-ci-{uuid.uuid4().hex[:10]}'
         vmdir = os.path.join(self._state_dir(), vm_id)
-        os.makedirs(vmdir)
+        os.makedirs(vmdir, exist_ok=True)  # pre-created by the hub fallback
         q = {'dir': vmdir, 'pidfile': os.path.join(vmdir, 'qemu.pid'),
              'console': os.path.join(vmdir, 'console.log')}
         disk = os.path.join(vmdir, 'disk.qcow2')
@@ -931,11 +937,14 @@ class QemuBackend(VMBackend):
         port = _free_port()
         # private NIC: one L2 segment shared by this run's VMs — a
         # multicast socket when the control node supports it, else a
-        # dgram unix socket into the L2 hub (see provision()).
+        # dgram unix socket into the L2 hub (see provision())
         if MCAST_OK:
-            priv_netdev = f'socket,id=priv,mcast={MCAST_GROUP}:{seg}'
+            priv_netdev = f'socket,id=priv,mcast={MCAST_GROUP}:{c["seg"]}'
         else:
-            priv_netdev = c['priv_netdev']
+            priv_netdev = (
+                f'dgram,id=priv,'
+                f'local.type=unix,local.path={q["dir"]}/priv.sock,'
+                f'remote.type=unix,remote.path={c["hub_sock"]}')
         try:
             self._seed(vmdir, vm_id, keys, net)
             self._overlay(c, disk)
@@ -961,16 +970,6 @@ class QemuBackend(VMBackend):
             self._stop_swtpm(vmdir)
             shutil.rmtree(vmdir, ignore_errors=True)
             raise
-        if c.get('priv_pidfile'):
-            # the L2 hub stops once every VM's qemu is gone; -daemonize
-            # has returned, so qemu.pid now holds the real pid
-            try:
-                with open(q['pidfile']) as f:
-                    pid = int(f.read().strip())
-            except (OSError, ValueError):
-                pid = 0
-            with open(c['priv_pidfile'], 'w') as f:
-                f.write(str(pid))
         if 'vnc_websocket' in q:
             print(f'== vm {vm_id}: VNC websocket 127.0.0.1:{q["vnc_websocket"]}')
         return VMHandle(host='127.0.0.1', port=port, id=vm_id, key=key,
@@ -1026,49 +1025,65 @@ class QemuBackend(VMBackend):
         self._check_host(cfgs)
         _usb_assign(cfgs)
         keys, key = self._pubkeys()
-        # one private L2 segment per call: runs on the same host stay isolated
-        seg = _free_port(socket.SOCK_DGRAM)
+        nets = self._nets(cfgs)
+        handles = []
+        # one private L2 segment per call: runs on the same host stay
+        # isolated. Multicast keys the segment on a UDP port; the hub
+        # fallback keys it on this run's own VM directories (an unbound
+        # ephemeral port can be picked by two provisioning runs at once,
+        # and a reused name would resurrect another run's hub socket).
         if MCAST_OK:
+            seg = _free_port(socket.SOCK_DGRAM)
             for c in cfgs:
-                c['priv_netdev'] = f'socket,id=priv,mcast={MCAST_GROUP}:{seg}'
-        else:
+                c['seg'] = seg
+        hub, dirs = None, []
+        if not MCAST_OK:
             print('== qemu backend: multicast unavailable on this host, '
                   'using the L2 hub for the private NICs')
             # qemu's TCP socket netdev is point-to-point, so a chain of
             # listen/connect pairs cannot put more than two VMs on one
             # segment. Use the same AF_UNIX dgram hub the krun backend
             # uses: every VM's dgram netdev sends to and receives from
-            # the hub, which floods each frame to every other peer.
-            hub_sock = os.path.join(self._state_dir(), f'hub-{seg}.sock')
-            pidfiles = []
-            for i, c in enumerate(cfgs):
-                vm_sock = os.path.join(self._state_dir(),
-                                       f'vm{i}-{seg}.sock')
-                c['priv_netdev'] = (
-                    f'dgram,id=priv,'
-                    f'local.type=unix,local.path={vm_sock},'
-                    f'remote.type=unix,remote.path={hub_sock}')
-                pidfiles.append(
-                    os.path.join(self._state_dir(),
-                                 f'vm{i}-{seg}.pidfile'))
-                c['priv_pidfile'] = pidfiles[-1]
-            subprocess.Popen(
-                [sys.executable,
-                 os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              'krunproc.py'),
-                 'hub', hub_sock, *pidfiles],
+            # the hub, which floods each frame to every other peer. The
+            # hub socket, the VM sockets and the qemu.pid files the hub
+            # watches all live under this run's VM directories, whose
+            # uuid names no other run shares or sweeps. qemu's dgram
+            # netdev connects while qemu initializes, so the hub socket
+            # must exist first.
+            ids = [f'freeipa-ci-{uuid.uuid4().hex[:10]}' for _ in cfgs]
+            dirs = [os.path.join(self._state_dir(), i) for i in ids]
+            for d in dirs:
+                os.makedirs(d)
+            hub_sock = os.path.join(dirs[0], 'hub.sock')
+            for c, i in zip(cfgs, ids):
+                c['hub_sock'] = hub_sock
+                c['vm_id'] = i
+            hub = subprocess.Popen(
+                [sys.executable, KRUNPROC, 'hub', hub_sock,
+                 *[os.path.join(d, 'qemu.pid') for d in dirs]],
                 start_new_session=True)
-        nets = self._nets(cfgs)
-        handles = []
         try:
+            if not MCAST_OK:
+                for _ in range(100):
+                    if os.path.exists(hub_sock):
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise VMBackendError(
+                        'qemu backend: the private-network hub did not start')
             for net, c in zip(nets, cfgs):
-                handles.append(self._start(keys, key, net, seg, c))
+                handles.append(self._start(keys, key, net, c))
         except Exception:
             for h in handles:
                 try:
                     self.terminate(h)
                 except VMBackendError as e:
                     print(f'== {e}')
+            if hub:
+                hub.terminate()
+            for d in dirs:
+                if os.path.basename(d) not in [h.id for h in handles]:
+                    shutil.rmtree(d, ignore_errors=True)
             raise
         return handles
 
@@ -1081,20 +1096,10 @@ class QemuBackend(VMBackend):
         if pid:
             stop_qemu(pid)
         self._stop_swtpm(q['dir'])
-        # drop this VM's L2-hub socket (non-multicast fallback); the hub
-        # process itself exits once no VM pidfile is alive any more
-        for f in glob.glob(os.path.join(self._state_dir(), 'vm*-*.sock')):
-            try:
-                with open(f[:-len('.sock')] + '.pidfile') as pf:
-                    live = int(pf.read())
-                os.kill(live, 0)   # raises if the VM's qemu is gone
-                continue
-            except (OSError, ValueError):
-                pass
-            try:
-                os.unlink(f)
-            except FileNotFoundError:
-                pass
+        # the VM's private-NIC socket (non-multicast fallback) is priv.sock
+        # in its own directory, removed with the rest; the hub process exits
+        # once every VM of its run is gone. Nothing outside this VM's
+        # directory is touched: the state_dir is shared by concurrent runs.
         for f in self._VM_FILES:
             try:
                 os.remove(os.path.join(q['dir'], f))
