@@ -111,9 +111,9 @@ class ExternalProvider:
             return
         lines = out.splitlines()
         fqdn = lines[0] if lines else '?'
-        expected = f'{h.name}.{self.spec.domain}'
-        host_ok = 'OK' if fqdn.endswith(self.spec.domain) else \
-            f'MISMATCH (expected suffix .{self.spec.domain})'
+        domain = self.spec.host_domain(h)
+        host_ok = 'OK' if fqdn.endswith(domain) else \
+            f'MISMATCH (expected suffix .{domain})'
         dist = next((l for l in lines if 'PRETTY_NAME' in l), '?')
         ipa = next((l for l in lines if 'IPA:' in l
                     or 'freeipa-server-' in l or 'freeipa-server-common' in l
@@ -160,7 +160,7 @@ class ExternalProvider:
         The FQDN must be the first name on the IP line: ipa-replica-install
         reverse-resolves the master's IP and compares against it."""
         for t in self.spec.hosts:
-            dom = self.spec.ad_domain if t.is_ad else self.spec.domain
+            dom = self.spec.host_domain(t)
             fqdn = t.name if t.name.endswith('.' + dom) \
                 else f'{t.name}.{dom}'
             ip, short = t.ip or t.address, fqdn.split('.')[0]
@@ -192,7 +192,7 @@ class ExternalProvider:
 
     def _write_config(self):
         import yaml
-        hosts, ad_hosts = [], []
+        hosts, ad_hosts, trusted_hosts = [], [], []
         for h in self.spec.hosts:
             entry = {'name': h.name, 'role': h.role,
                      'ip': h.ip or h.address}
@@ -202,12 +202,20 @@ class ExternalProvider:
                 if h.os == 'samba':
                     entry['host_type'] = 'samba'
                 ad_hosts.append(entry)
+            elif h.is_trusted:
+                # the framework names the roles of that domain as those of
+                # the first one, and tells them apart by the domain
+                entry['role'] = h.role[len('trusted_'):]
+                trusted_hosts.append(entry)
             else:
                 hosts.append(entry)
         domains = [{'name': self.spec.domain, 'type': 'IPA', 'hosts': hosts}]
         if ad_hosts:
             domains.append({'name': self.spec.ad_domain, 'type': 'AD',
                             'hosts': ad_hosts})
+        if trusted_hosts:
+            domains.append({'name': self.spec.trusted_domain,
+                            'type': 'TRUSTED_IPA', 'hosts': trusted_hosts})
         cfg = {
             'admin_name': self.spec.admin_name,
             'admin_password': self.spec.admin_password,
