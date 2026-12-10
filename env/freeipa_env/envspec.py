@@ -45,6 +45,10 @@ class EnvSpecError(Exception):
     pass
 
 
+# roles of the second IPA deployment, named as the framework names them
+TRUSTED_ROLES = ('trusted_master', 'trusted_replica', 'trusted_client')
+
+
 @dataclass
 class HostSpec:
     role: str
@@ -71,6 +75,12 @@ class HostSpec:
     def is_ad(self):
         """An Active Directory domain controller, not an IPA host"""
         return self.role == 'ad'
+
+    @property
+    def is_trusted(self):
+        """A host of the second IPA deployment (the test framework's
+        TRUSTED_IPA domain), for tests that need two IPA realms"""
+        return self.role in TRUSTED_ROLES
 
 
 @dataclass
@@ -116,6 +126,8 @@ class EnvSpec:
     admin_password: str = 'Secret123'
     # the Active Directory domain of the hosts with the `ad` role
     ad_domain: str = 'ad.test'
+    # the domain of the hosts with a `trusted_*` role: another IPA deployment
+    trusted_domain: str = 'trusted.test'
     dirman_password: str = 'Secret123'
     hosts: list = field(default_factory=list)
     resources: dict = field(default_factory=dict)
@@ -158,6 +170,12 @@ class EnvSpec:
             raise EnvSpecError('env needs at least one host')
         if not any(h.role == 'master' for h in spec.hosts):
             raise EnvSpecError('env needs a master host')
+        if (any(h.is_trusted for h in spec.hosts)
+                and not any(h.role == 'trusted_master' for h in spec.hosts)):
+            raise EnvSpecError('trusted_* hosts need a trusted_master')
+        if (any(h.is_trusted for h in spec.hosts)
+                and spec.trusted_domain.lower() == spec.domain.lower()):
+            raise EnvSpecError('trusted_domain must differ from domain')
         spec.run = RunSpec.from_dict(d.get('run'))
         if spec.build is not None:
             if not isinstance(spec.build, dict):
@@ -220,6 +238,8 @@ class EnvSpec:
         return self.hosts_by_role('master')[0]
 
     def resource(self, role):
+        # a trusted_* host needs what the same role of the first deployment does
+        role = role[len('trusted_'):] if role in TRUSTED_ROLES else role
         d = dict(self.DEFAULT_RESOURCES.get(role, self.DEFAULT_RESOURCES['client']))
         d.update(self.resources.get(role, {}))
         return d
@@ -227,8 +247,15 @@ class EnvSpec:
     def host_fqdn(self, h):
         """FQDN for a host: <name>.<domain> unless it is external (its own
         FQDN is authoritative; name is a label only). An AD host is named in
-        the AD domain."""
-        return f'{h.name}.{self.ad_domain if h.is_ad else self.domain}'
+        the AD domain, a trusted_* host in the trusted domain."""
+        return f'{h.name}.{self.host_domain(h)}'
+
+    def host_domain(self, h):
+        if h.is_ad:
+            return self.ad_domain
+        if h.is_trusted:
+            return self.trusted_domain
+        return self.domain
 
     def podman_image(self, h):
         img = h.image or self.image

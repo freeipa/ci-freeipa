@@ -1,0 +1,46 @@
+# Two IPA deployments in four qemu VMs, for the IPA-to-IPA trust established
+# with a kuipa invitation (freeipa doc/designs/ipa_to_ipa_trust.md,
+# ipatests test_integration/test_kuipa_ipa_trust.py): a master and a client
+# in ipa.test, and a master and a client in b.test, the framework's
+# TRUSTED_IPA domain. Needs /dev/kvm.
+#
+# The IPA and kuipa packages are built outside, in mock, against the COPR
+# abbra/pqc, and installed over what the COPR provides:
+#
+#   vm.rpms: the freeipa and kuipa RPMs of the build. Point the globs at
+#            your own directories.
+#
+# freeipa-env up   presets/qemu-kuipa-ipa-trust.yaml
+# freeipa-env run  presets/qemu-kuipa-ipa-trust.yaml
+# freeipa-env down presets/qemu-kuipa-ipa-trust.yaml
+name: qemu-kuipa-ipa-trust
+provider: nested
+inner: external
+domain: ipa.test
+trusted_domain: b.test
+dns_forwarder: 8.8.8.8
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+  - {role: trusted_master, name: master2}
+  - {role: trusted_client, name: client2}
+resources:
+  master: {memory: 3300m, memory-swap: 6600m}
+  client: {memory: 1536m, memory-swap: 2048m}
+run:
+  mode: integration
+  setup_dns: true
+  tests:
+    - test_integration/test_kuipa_ipa_trust.py
+vm:
+  backend: qemu
+  dns: [8.8.8.8, 1.1.1.1]
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  disk: 40G
+  guest_packages: [ipa-distro]
+  copr: [abbra/pqc]
+  selinux: enforcing
+  rpms:
+    - ~/tmp/ipa-trust/rpms/kuipa/*.rpm
+    - ~/tmp/ipa-trust/rpms/freeipa/*.rpm

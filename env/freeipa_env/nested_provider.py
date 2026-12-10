@@ -182,8 +182,8 @@ class NestedProvider:
         for raw in self.spec.raw['hosts']:
             vm = self._vms[place[raw['name']]]
             h = dict(raw)
-            domain = (self.spec.ad_domain if raw['role'] == 'ad'
-                      else self.spec.domain)
+            domain = self.spec.host_domain(
+                next(x for x in self.spec.hosts if x.name == raw['name']))
             h.update(name=f"{raw['name']}.{domain}",
                      address=vm.host, port=vm.port, ip=self._vm_ip(vm))
             hosts.append(h)
