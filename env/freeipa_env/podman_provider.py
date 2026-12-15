@@ -398,8 +398,9 @@ class PodmanProvider:
                 ' /root/.ssh/authorized_keys'
                 f' && echo {pubkey} >> /root/.ssh/authorized_keys',
                 log=f'{h.name}.setup.log')
-        # keep the private key available to the provisioner (framework on
-        # the host uses root_ssh_key_filename in the config)
+        # keep a copy of the private key in the workdir so a human can
+        # ssh into the containers from the host; the test framework runs
+        # inside the master and uses SSH_PRIVKEY_IN_CONTAINER instead
         self._podman(['cp', f'{cname}:{SSH_PRIVKEY_IN_CONTAINER}',
                       os.path.join(self.workdir, 'id_rsa')])
         os.chmod(os.path.join(self.workdir, 'id_rsa'), 0o600)
@@ -490,7 +491,11 @@ class PodmanProvider:
             # the framework's own default is 8.8.8.8; a null forwarder in
             # the YAML would not be picked up the same way
             'dns_forwarder': self.spec.dns_forwarder or '8.8.8.8',
-            'root_ssh_key_filename': os.path.join(self.workdir, 'id_rsa'),
+            # the framework reads this inside the master container, where
+            # the workdir does not exist; a host path here is reported by
+            # ssh as "Identity file ... not accessible" on every command,
+            # which fails any test that asserts on stderr
+            'root_ssh_key_filename': SSH_PRIVKEY_IN_CONTAINER,
             'domains': domains,
         }
         import yaml
