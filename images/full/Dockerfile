@@ -62,6 +62,35 @@ RUN set -eux; \
     fi; \
     rm -rf /root/rpms /var/cache/dnf/*
 
+# ipacta lane: replace the Dogtag CA backend with ipacta.
+#
+# ipacta is a drop-in replacement for the Dogtag PKI server, so its RPMs
+# carry `Provides: dogtag-pki-server` and `Provides: python3-dogtag-pki`
+# and dnf needs --allowerasing to swap the Dogtag packages out. ipacta
+# also ships its own /usr/share/tomcat/bin/version.sh, a plain file
+# conflict with tomcat-common that --allowerasing does not resolve, so the
+# tomcat stack goes first: only the Dogtag packages pull it in, and ipacta
+# serves the CA from its own daemon.
+#
+# images/build.sh --ipacta-rpms DIR fills ipacta-rpms/ in the build context
+# and sets this arg; the directory is empty for every other lane.
+ARG IPACTA_RPMS=
+
+COPY ipacta-rpms/ /root/ipacta-rpms/
+
+RUN set -eux; \
+    if [ -n "${IPACTA_RPMS}" ]; then \
+        inst=; \
+        for p in tomcat tomcat-common tomcat-lib dogtag-jss-tomcat \
+                 dogtag-pki-server; do \
+            if rpm -q "$p" >/dev/null 2>&1; then inst="$inst $p"; fi; \
+        done; \
+        if [ -n "$inst" ]; then dnf -y remove $inst; fi; \
+        dnf -y install --allowerasing /root/ipacta-rpms/*.rpm; \
+        rpm -q ipacta; \
+    fi; \
+    rm -rf /root/ipacta-rpms /var/cache/dnf/*
+
 # Samba lane (design §3.3): freeipa-server-trust-ad and freeipa-client-samba
 # come from the IPA RPM set; their samba-* dependencies resolve from the
 # distro repos (4.24.x). python3-samba provides the server-side python

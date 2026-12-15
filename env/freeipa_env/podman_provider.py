@@ -41,7 +41,7 @@ class PodmanError(Exception):
 class PodmanProvider:
     def __init__(self, spec, workdir, tool='podman', seccomp=None,
                  copr=None, ipa_from=None, ipa_packages=None,
-                 ipa_add=None):
+                 ipa_add=None, ipacta_rpms=None):
         self.spec = spec
         self.workdir = workdir
         self._resolved = {}
@@ -51,6 +51,7 @@ class PodmanProvider:
         self.ipa_from = ipa_from
         self.ipa_packages = ipa_packages
         self.ipa_add = ipa_add
+        self.ipacta_rpms = ipacta_rpms
         self.logdir = os.path.join(workdir, 'logs')
         self.config_path = os.path.join(workdir, 'ipa-test-config.yaml')
 
@@ -141,7 +142,8 @@ class PodmanProvider:
                                      tool=self.tool, force=force,
                                      copr=self.copr, ipa_from=ipa_from,
                                      ipa_packages=self.ipa_packages,
-                                     ipa_add=self.ipa_add)
+                                     ipa_add=self.ipa_add,
+                                     ipacta_rpms=self.ipacta_rpms)
         except ImageBuildError as e:
             raise PodmanError(str(e))
         for ref, (concrete, img_id) in result.items():

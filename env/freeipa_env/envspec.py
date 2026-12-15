@@ -180,16 +180,22 @@ class EnvSpec:
         if spec.build is not None:
             if not isinstance(spec.build, dict):
                 raise EnvSpecError('build: must be a mapping')
-            known = {'srpm', 'force'}
+            known = {'srpm', 'force', 'ipacta_rpms'}
             unknown = set(spec.build) - known
             if unknown:
                 raise EnvSpecError(f'build: unknown keys {sorted(unknown)}')
-            if not spec.build.get('srpm'):
+            if spec.build.get('ipacta_rpms'):
+                spec.build['ipacta_rpms'] = os.path.expanduser(
+                    spec.build['ipacta_rpms'])
+            if spec.build.get('srpm'):
+                # the SRPM path is consumed on the control node as an argv
+                # element (no shell), so expand a leading ~ here
+                spec.build['srpm'] = os.path.expanduser(spec.build['srpm'])
+            elif not spec.build.get('ipacta_rpms'):
+                # ipacta_rpms on its own is a CA-backend swap on top of a
+                # dnf IPA source, which needs no SRPM
                 raise EnvSpecError('build: srpm (path to .src.rpm or dir) '
                                    'is required')
-            # the SRPM path is consumed on the control node as an argv
-            # element (no shell), so expand a leading ~ here
-            spec.build['srpm'] = os.path.expanduser(spec.build['srpm'])
         if spec.framework_key is not None:
             fk = spec.framework_key
             if not isinstance(fk, dict):

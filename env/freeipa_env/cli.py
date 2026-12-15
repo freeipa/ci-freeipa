@@ -154,7 +154,9 @@ def make_provider(spec, workdir, args):
                               ipa_packages=getattr(args, 'ipa_packages',
                                                    None),
                               ipa_add=getattr(args, 'add_ipa_package',
-                                              None) or None)
+                                              None) or None,
+                              ipacta_rpms=getattr(args, 'ipacta_rpms',
+                                                  None))
     if spec.provider == 'nested':
         return NestedProvider(spec, workdir, args)
     return ExternalProvider(spec, workdir, strict=args.strict,
@@ -1420,6 +1422,13 @@ def main(argv=None):
                              'the default package list (repeatable), e.g. '
                              'kuipa; unlike --ipa-packages it never needs '
                              'the default list copied')
+        sp.add_argument('--ipacta-rpms', default=None, metavar='DIR',
+                        help='directory with the ipacta RPMs; bakes the '
+                             'ipacta CA backend into the channel image '
+                             'instead of Dogtag (build.sh --ipacta-rpms). '
+                             'Combines with any IPA source mode, because it '
+                             'replaces only the CA backend. Can also be set '
+                             'as build.ipacta_rpms in the env file.')
 
     sp = sub.add_parser('up', help='create (or attach) the environment')
     add_common(sp)

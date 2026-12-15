@@ -45,7 +45,7 @@ def _build_sh():
 
 def build_sh_argv(srpm, channel, dist=None, tool='podman', tag=None,
                   copr=None, ipa_from=None, ipa_packages=None,
-                  ipa_add=None):
+                  ipa_add=None, ipacta_rpms=None):
     """Flag arguments (after the build.sh path) that bake one channel image.
     Shared by the local build path (podman provider / `freeipa-env ensure`,
     which shells out to build.sh here) and the remote path (the queue
@@ -61,10 +61,16 @@ def build_sh_argv(srpm, channel, dist=None, tool='podman', tag=None,
       * ``'distro'``: install the IPA packages the distribution itself ships
         (`build.sh --ipa-from-distro`); no COPR repo may be given.
     In both dnf modes ``srpm`` is ignored; ``ipa_packages`` (when set)
-    overrides the default dnf spec set and ``ipa_add`` extends it."""
+    overrides the default dnf spec set and ``ipa_add`` extends it.
+
+    ``ipacta_rpms`` is orthogonal to all three: it names a directory of
+    ipacta RPMs that replace the Dogtag CA backend in the baked image
+    (`build.sh --ipacta-rpms`), whatever the IPA itself comes from."""
     base = ['--channel', str(channel),
             '--dist', str(dist or '44'),
             '--tool', str(tool or 'podman')]
+    if ipacta_rpms:
+        base += ['--ipacta-rpms', str(ipacta_rpms)]
     if tag:
         base += ['--tag', str(tag)]
     for repo in (copr or []):
@@ -81,7 +87,7 @@ def build_sh_argv(srpm, channel, dist=None, tool='podman', tag=None,
 
 def ensure_channels(spec, workdir, channels, tool='podman', force=False,
                     copr=None, ipa_from=None, ipa_packages=None,
-                    ipa_add=None):
+                    ipa_add=None, ipacta_rpms=None):
     """Ensure each abstract channel reference's full image is present on this
     host, building the absent ones (or all, when ``force``). Returns
     {ref: (concrete_tag, image_id)}.
@@ -96,6 +102,8 @@ def ensure_channels(spec, workdir, channels, tool='podman', force=False,
     """
     build = getattr(spec, 'build', None) or {}
     srpm = build.get('srpm')
+    if ipacta_rpms is None:
+        ipacta_rpms = build.get('ipacta_rpms')
     dist = getattr(spec, 'dist', None)
     out = {}
     for ref in channels:
@@ -119,7 +127,7 @@ def ensure_channels(spec, workdir, channels, tool='podman', force=False,
                 f'block (or pass --srpm to the ensure command)')
         _build_one(tool, srpm, cname, dist, tag, workdir, force, copr,
                    ipa_from=ipa_from, ipa_packages=ipa_packages,
-                   ipa_add=ipa_add)
+                   ipa_add=ipa_add, ipacta_rpms=ipacta_rpms)
         img_id = _image_id(tool, concrete)
         if not img_id:
             raise ImageBuildError(
@@ -130,13 +138,15 @@ def ensure_channels(spec, workdir, channels, tool='podman', force=False,
 
 
 def _build_one(tool, srpm, channel, dist, tag, workdir, force, copr=None,
-               ipa_from=None, ipa_packages=None, ipa_add=None):
+               ipa_from=None, ipa_packages=None, ipa_add=None,
+               ipacta_rpms=None):
     """Run build.sh to (re)build one channel image (compiling the SRPM or,
     with ``ipa_from``, installing the IPA packages with dnf);
     stream output to workdir/logs/images-build.log and the caller's stderr."""
     args = ['bash', _build_sh()] + build_sh_argv(
         srpm, channel, dist=dist, tool=tool, tag=tag, copr=copr,
-        ipa_from=ipa_from, ipa_packages=ipa_packages, ipa_add=ipa_add)
+        ipa_from=ipa_from, ipa_packages=ipa_packages, ipa_add=ipa_add,
+        ipacta_rpms=ipacta_rpms)
     verb = 'rebuilding' if force else 'building'
     source = {'copr': 'COPR repos ' + ' '.join(copr or []),
               'distro': 'the distribution repos'}.get(ipa_from,
