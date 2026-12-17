@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 
+from . import container as container_mode
 from .envspec import EnvSpec
 from .image import channel_tag, is_channel
 
@@ -32,10 +33,28 @@ CONFIG_PATH_IN_CONTAINER = '/root/.ipa/ipa-test-config.yaml'
 SSH_PRIVKEY_IN_CONTAINER = '/root/.ssh/id_rsa'
 SYSTEMD_TIMEOUT_S = 180
 IGNORED_SERVICES = ['nis-domainname']
+# opt back in to allow_time_change on a control node that is not a VM
+ALLOW_TIME_CHANGE_ENV = 'FREEIPA_CI_ALLOW_TIME_CHANGE'
 
 
 class PodmanError(Exception):
     pass
+
+
+def control_node_virt():
+    """What the control node runs on, per systemd-detect-virt -v.
+
+    'none' on bare metal, a hypervisor name ('kvm', 'qemu', ...) in a VM,
+    a container runtime name in a container. Unknown ('') when
+    systemd-detect-virt is missing, which is treated as bare metal: the
+    cautious reading.
+    """
+    try:
+        p = subprocess.run(['systemd-detect-virt', '-v'],
+                           capture_output=True, text=True, check=False)
+    except OSError:
+        return ''
+    return p.stdout.strip()
 
 
 class PodmanProvider:
@@ -278,10 +297,15 @@ class PodmanProvider:
                 # (test_ipaplatform/test_tasks.py::test_detect_container).
                 '-e', 'container=podman',
                 '--cap-add', 'ALL',
-                '--cap-drop', 'CAP_SYS_TIME',
                 '--security-opt', 'label=disable',
                 '--memory', res['memory'],
                 '--memory-swap', res['memory-swap']]
+        if not self.spec.allow_time_change:
+            # a container shares the host's CLOCK_REALTIME: with this cap
+            # a test that runs `date -s` (test_ipa_cert_fix, test_hsm's
+            # TestHSMcertFix) moves the clock of the machine running
+            # ci-freeipa, not the container's.
+            args += ['--cap-drop', 'CAP_SYS_TIME']
         if self.seccomp:
             args += ['--security-opt', f'seccomp={self.seccomp}']
         args += ['-v', f'{self.config_path}:{CONFIG_PATH_IN_CONTAINER}:ro']
@@ -519,7 +543,38 @@ class PodmanProvider:
         }
 
     # ------------------------------------------------------------------ ops
+    def _check_time_change(self):
+        """Refuse allow_time_change unless the clock is expendable.
+
+        The containers share the control node's CLOCK_REALTIME, so the cap
+        is only safe where that clock belongs to a throwaway machine: the
+        VM of a nested env (`provider: nested`, `inner: podman`), which
+        systemd-detect-virt reports as a hypervisor. Anywhere else the
+        test would move the user's own clock by three years, so say so and
+        stop rather than do it.
+        """
+        if not self.spec.allow_time_change:
+            return
+        virt = control_node_virt()
+        if os.environ.get(ALLOW_TIME_CHANGE_ENV):
+            print(f'== allow_time_change: {ALLOW_TIME_CHANGE_ENV} is set, '
+                  f'granting CAP_SYS_TIME (this clock is {virt or "unknown"})')
+            return
+        if virt in ('', 'none') or container_mode.in_container():
+            raise PodmanError(
+                f'{self.spec.name} sets allow_time_change, which grants the '
+                f'containers CAP_SYS_TIME. They share this machine\'s '
+                f'CLOCK_REALTIME, so a test that runs `date -s` would move '
+                f'*this* clock, and systemd-detect-virt says this is '
+                f'{virt or "an unknown environment"} -- not a VM whose clock '
+                f'is expendable. Run the env through the nested provider on '
+                f'a qemu VM (inner: podman), or set '
+                f'{ALLOW_TIME_CHANGE_ENV}=1 to accept the clock change here.')
+        print(f'== allow_time_change: granting CAP_SYS_TIME; this control '
+              f'node is a {virt} guest, so `date -s` moves the guest clock')
+
     def up(self):
+        self._check_time_change()
         os.makedirs(self.logdir, exist_ok=True)
         # build the spec's channel images ourselves (design §3.10) before
         # resolving them; a no-op when the spec has no build.srpm.

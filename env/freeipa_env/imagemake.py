@@ -104,6 +104,8 @@ def ensure_channels(spec, workdir, channels, tool='podman', force=False,
     srpm = build.get('srpm')
     if ipacta_rpms is None:
         ipacta_rpms = build.get('ipacta_rpms')
+    if not ipa_add:
+        ipa_add = build.get('ipa_add')
     dist = getattr(spec, 'dist', None)
     out = {}
     for ref in channels:
