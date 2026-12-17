@@ -76,6 +76,23 @@ known_presets() {
 
 preset_path() { echo "$PRESET_DIR/$1.yaml"; }
 
+# The pqc presets cannot use the distribution's FreeIPA (4.13 has no
+# ML-DSA in caIPAserviceCert's signingAlgsAllowed). They need a 4.14+
+# SRPM named in the spec's build.srpm, and `ensure` has no --srpm flag
+# to supply one from here, so the spec is the only place it can come
+# from.
+has_build_srpm() { python3 -c "
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1])) or {}
+raise SystemExit(0 if (d.get('build') or {}).get('srpm') else 1)" \
+    "$(preset_path "$1")"; }
+
+provider_of() { python3 -c "
+import sys, yaml
+print(yaml.safe_load(open(sys.argv[1])).get('provider', 'podman'))" \
+    "$(preset_path "$1")"; }
+
+
 note_for() {
     case " $1 " in
         *" hsm/certfix "*)        echo "cannot pass under podman: needs a clock it may move; use hsm/certfix-nested" ;;
@@ -126,6 +143,20 @@ fi
 
 for p in "${SELECTED[@]}"; do
     [ -f "$(preset_path "$p")" ] || die "no such preset: $p (--list shows them)"
+    case "$NEEDS_SRPM" in
+        *" $p "*)
+            has_build_srpm "$p" || die \
+"$p needs FreeIPA >= 4.14: the distribution's 4.13 has no ML-DSA entry in
+    caIPAserviceCert's signingAlgsAllowed, so the install cannot issue its
+    own service certificates. Build an SRPM from a FreeIPA master checkout
+    and name it in the preset, because \`ensure\` takes no --srpm:
+
+        scripts/make-srpms.sh ~/freeipa
+        # then add to $(preset_path "$p"):
+        #   build:
+        #     srpm: /path/to/freeipa-4.14.*.src.rpm"
+            ;;
+    esac
 done
 
 # -------------------------------------------------------------- the RPMs
@@ -306,9 +337,14 @@ run_one() {
     echo "== $p   $(date -Is)"
     [ -n "$(note_for "$p")" ] && echo "== note: $(note_for "$p")"
     echo "=================================================================="
+    # a preset carrying build.srpm is compiled from it; everything else
+    # installs the distribution's FreeIPA
+    local src=(--ipa-from-distro)
+    has_build_srpm "$p" && src=()
+
     if [ "$DRY" = 1 ]; then
-        echo "   ensure $path --ipa-from-distro --ipacta-rpms $RPMS"
-        echo "   up     $path --ipa-from-distro --ipacta-rpms $RPMS"
+        echo "   ensure $path ${src[*]} --ipacta-rpms $RPMS"
+        echo "   up     $path ${src[*]} --ipacta-rpms $RPMS"
         echo "   run    $path ${EXTRA_TESTS[*]:-}"
         echo "   down   $path"
         RESULTS+=("$p|dry-run|")
@@ -318,10 +354,10 @@ run_one() {
     [ "$(provider_of "$p")" = nested ] && stage_nested_rpms
 
     CURRENT=$p
-    if ! phase "$p" ensure ensure "$path" --ipa-from-distro --ipacta-rpms "$RPMS"; then
+    if ! phase "$p" ensure ensure "$path" "${src[@]}" --ipacta-rpms "$RPMS"; then
         RESULTS+=("$p|ENSURE FAILED|"); cleanup; return 1
     fi
-    if ! phase "$p" up up "$path" --ipa-from-distro --ipacta-rpms "$RPMS"; then
+    if ! phase "$p" up up "$path" "${src[@]}" --ipacta-rpms "$RPMS"; then
         RESULTS+=("$p|UP FAILED|"); cleanup; return 1
     fi
 
@@ -365,11 +401,6 @@ env_name() { python3 -c "
 import sys, yaml
 print(yaml.safe_load(open(sys.argv[1]))['name'])" "$(preset_path "$1")"; }
 
-provider_of() { python3 -c "
-import sys, yaml
-print(yaml.safe_load(open(sys.argv[1])).get('provider', 'podman'))" \
-    "$(preset_path "$1")"; }
-
 # A nested env ships only the spec to its VM, so the RPM directory has to
 # travel inside the rsynced tree: the preset names it relative to
 # <remote_ci>/env, which is env/generated/ipacta-rpms here.
@@ -402,11 +433,13 @@ if [ "$REBUILD" = 1 ]; then
         [ "$(provider_of "$p")" = nested ] && continue
         first=$p; break
     done
+    bake_src=(--ipa-from-distro)
+    [ -n "$first" ] && has_build_srpm "$first" && bake_src=()
     if [ -z "$first" ]; then
         echo "== only nested presets selected: the image is built on the VM"
     elif [ "$DRY" = 1 ]; then
         echo "== would bake the channel image once:"
-        echo "   ensure $(preset_path "$first") --ipa-from-distro --ipacta-rpms $RPMS --build"
+        echo "   ensure $(preset_path "$first") ${bake_src[*]} --ipacta-rpms $RPMS --build"
     else
         # podman's image build is several hundred lines of dnf; keep it
         # in a file like every other phase
@@ -415,11 +448,11 @@ if [ "$REBUILD" = 1 ]; then
         echo "== baking the channel image from $RPMS (once, for every preset)"
         bake_t0=$SECONDS
         if [ "$VERBOSE" = 1 ]; then
-            "${FREEIPA_ENV[@]}" ensure "$(preset_path "$first")" --ipa-from-distro \
+            "${FREEIPA_ENV[@]}" ensure "$(preset_path "$first")" "${bake_src[@]}" \
                 --ipacta-rpms "$RPMS" --build 2>&1 | tee "$bake_log"
             bake_rc=${PIPESTATUS[0]}
         else
-            "${FREEIPA_ENV[@]}" ensure "$(preset_path "$first")" --ipa-from-distro \
+            "${FREEIPA_ENV[@]}" ensure "$(preset_path "$first")" "${bake_src[@]}" \
                 --ipacta-rpms "$RPMS" --build >"$bake_log" 2>&1
             bake_rc=$?
         fi
