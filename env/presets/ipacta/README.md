@@ -75,6 +75,23 @@ result:
 rpm -qlp mockbuild/ipacta-*.rpm | grep profiles/ca
 ```
 
+## The script
+
+`scripts/ipacta-tests.sh` drives all of the below: it bakes the channel
+image once, then brings each preset up, runs it, reads its xunit report
+and tears it down again, and prints a table at the end.
+
+```sh
+scripts/ipacta-tests.sh --list
+scripts/ipacta-tests.sh --rpms /path/to/ipacta/mockbuild hsm/lwca vault
+scripts/ipacta-tests.sh --build-rpms /path/to/ipacta --all
+```
+
+`--build-rpms` does the autoreconf dance and the mock build described
+above, and checks the release string before it builds anything.
+`--list` also says which presets are known to fail and why.  The rest of
+this file is what the script does, for when it has to be done by hand.
+
 ## The four commands
 
 Run them from the ci-freeipa tree.  `ensure` bakes the channel image
