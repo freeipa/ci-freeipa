@@ -229,6 +229,9 @@ class NestedProvider:
         remote_ci = self._remote_ci()
         print(f'== vm {vm.target}: rsync ci-freeipa tree '
               f'({paths.CI_ROOT} -> {remote_ci})')
+        # rsync creates only the last component of its destination, and
+        # remote_ci is two deep (~/freeipa-ci/ci), so make it first.
+        ssh_run(vm, f'mkdir -p {self._rpath(remote_ci)}', check=True)
         for src, rel in paths.ship_sources():
             dst = remote_ci if not rel else f'{remote_ci}/{rel}'
             rsync_to(vm, src.rstrip('/') + '/', dst + '/')
