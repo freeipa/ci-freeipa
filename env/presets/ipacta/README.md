@@ -13,27 +13,66 @@ IPA source mode, because it replaces only the CA backend.
 
 ## Build the ipacta RPMs first
 
-Everything here needs a directory of ipacta RPMs.  `make rpms` needs
-`python3-devel` and `rpm-build`; if they are not on the host, build in
-a throwaway container:
+Everything here needs a directory of ipacta RPMs, and ipacta's own
+Makefile builds them.
+
+**Refresh the release string whenever HEAD has moved.**
+`configure.ac` computes it with `m4_esyscmd_s([utils/get-vr
+--release])`, and `m4_esyscmd_s` runs at *autoconf* time: the value is
+frozen into `configure`, and from there into `ipacta.spec`.  No build
+target re-runs autoconf, so `make srpm` will happily produce an RPM
+whose filename names a commit it does not contain -- which is exactly
+the kind of stale build that reads as a regression.  `autoreconf -i`
+is not enough either, because `autom4te.cache` caches the expansion;
+`-f` is what busts it:
 
 ```sh
 cd /path/to/ipacta
-make dist-gzip                                   # -> ipacta-0.1.1.tar.gz
+autoreconf -if && ./configure
+grep ^Release ipacta.spec        # must agree with: utils/get-vr --release
+```
+
+**Then build in a mock chroot**, which resolves the BuildRequires
+itself:
+
+```sh
+make mock:fedora-46-x86_64       # -> mockbuild/*.noarch.rpm (~90s)
+```
+
+Two things to know about that target.  It starts with
+`rm -rf mockbuild`, so copy out anything there you still want.  And on
+a host whose mock-core-configs still has Fedora 46 as rawhide,
+`/etc/mock/fedora-46-x86_64.cfg` is a symlink to
+`fedora-rawhide-x86_64.cfg` and the two roots are the same; pick the
+one that matches the preset's `dist:` once they diverge.
+
+**Without mock**, build the source RPM on the host -- `rpmbuild -ts`
+installs no BuildRequires, so this needs nothing but `rpm-build` --
+and rebuild it in a throwaway container of the target release:
+
+```sh
+make srpm                        # -> rpmbuild/SRPMS/ipacta-*.src.rpm
 mkdir -p /tmp/ipacta-rpms
-podman run --rm -v "$PWD":/src:z -v /tmp/ipacta-rpms:/out:z \
-    registry.fedoraproject.org/fedora:46 bash -c '
+podman run --rm -v "$PWD"/rpmbuild/SRPMS:/srpms:z \
+    -v /tmp/ipacta-rpms:/out:z registry.fedoraproject.org/fedora:46 bash -c '
 set -e
-dnf -y install rpm-build python3-devel >/dev/null
-rpmbuild --define "_topdir /tmp/rpmb" -ta /src/ipacta-0.1.1.tar.gz
+dnf -y install rpm-build >/dev/null
+dnf -y builddep /srpms/ipacta-*.src.rpm >/dev/null
+rpmbuild --define "_topdir /tmp/rpmb" --rebuild /srpms/ipacta-*.src.rpm
 cp /tmp/rpmb/RPMS/noarch/*.rpm /out/'
 ```
 
-Check what came out before trusting a result — a stale RPM set looks
-exactly like a regression:
+The SRPM has to keep its `.src.rpm` suffix inside the container: dnf5's
+`builddep` dispatches on the extension and reads any other name as a
+package name.
+
+Either way you get the same three packages -- `ipacta`,
+`python3-ipacta`, `python3-ipacta-pki` -- and either directory can be
+passed to `--ipacta-rpms`.  Check what came out before trusting a
+result:
 
 ```sh
-rpm -qlp /tmp/ipacta-rpms/ipacta-*.rpm | grep profiles/ca
+rpm -qlp mockbuild/ipacta-*.rpm | grep profiles/ca
 ```
 
 ## The four commands
@@ -44,8 +83,9 @@ pytest, `down` collects the logs and tears the environment down.
 
 ```sh
 P=env/presets/ipacta/vault.yaml
-freeipa-env ensure "$P" --ipa-from-distro --ipacta-rpms /tmp/ipacta-rpms --build
-freeipa-env up     "$P" --ipa-from-distro --ipacta-rpms /tmp/ipacta-rpms
+R=/path/to/ipacta/mockbuild          # or wherever the RPMs landed
+freeipa-env ensure "$P" --ipa-from-distro --ipacta-rpms "$R" --build
+freeipa-env up     "$P" --ipa-from-distro --ipacta-rpms "$R"
 freeipa-env run    "$P"
 freeipa-env down   "$P"
 ```
@@ -96,7 +136,7 @@ provider: podman
 dist: 46
 image: freeipa-current
 build:
-  ipacta_rpms: /tmp/ipacta-rpms
+  ipacta_rpms: /path/to/ipacta/mockbuild
 ```
 
 ```sh
