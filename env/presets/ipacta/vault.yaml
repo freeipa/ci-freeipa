@@ -1,0 +1,55 @@
+# ipacta without an HSM — TestInstallKRA (vaults)
+#
+# The software side of the KRA's own keys.  generate_kra_key() is
+# shared by the HSM and the internal token, so the HSM work has to be
+# checked against a plain install too: this exercises the transport,
+# storage and audit keys in the internal NSS DB, archiving and
+# retrieving secrets from a master with a KRA and a replica without
+# one.
+#
+# Topology is what the class declares (num_replicas = 1,
+# num_clients = 0), not what the PRCI job allocates.
+#
+#   --ipa-from-distro --ipacta-rpms DIR
+#
+# NOTE: this preset does not pass reliably, for a reason outside
+# ipacta.  ipaclient/plugins/vault.py builds the Fernet key with
+# base64.b64encode (standard alphabet) at :106 for a symmetric vault
+# and at :993 for an asymmetric one, but Fernet decodes its key with
+# urlsafe_b64decode; Python 3.15 warns that '+' and '/' will be
+# discarded and cryptography 51 rejects the key outright.  A 32-byte
+# key is 43 significant base64 characters, so it avoids both
+# characters only (62/64)**43 = 26% of the time.
+#
+# Three of the four tests here create a symmetric vault
+# (..._vault_master, ..._vault_replica_without_kra,
+# ..._vault_replica_with_kra) and so pass at random, independently,
+# about a quarter of the time each -- a different subset fails on
+# every run, on ipacta and on Dogtag alike.  Only
+# ..._shared_vault_replica_without_kra, which uses a standard vault,
+# is unaffected.
+#
+# The fix is upstream and two lines; it is carried in this tree as
+# ipacta's freeipa-vault-urlsafe-b64.patch (b64encode ->
+# urlsafe_b64encode at both sites).  Until it lands, read a failure
+# here as the upstream bug unless the error is something other than
+#
+#   ValueError: Fernet key must be 32 url-safe base64-encoded bytes.
+
+provider: podman
+name: ipacta-vault
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+  - {role: replica, name: replica1}
+resources:
+  master: {memory: 3300m, memory-swap: 6600m}
+  replica: {memory: 3300m, memory-swap: 6600m}
+run:
+  mode: integration
+  setup_dns: true
+  setup_kra: true
+  tests:
+    - test_integration/test_vault.py::TestInstallKRA

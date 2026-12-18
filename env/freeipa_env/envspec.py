@@ -134,7 +134,11 @@ class EnvSpec:
     run: Optional[RunSpec] = None
     # build the IPA RPMs ourselves (design doc §3.10): the podman provider
     # compiles the SRPM (make srpms) in the freeipa-ci/build image and bakes
-    # the channel full image from the result. {srpm: path, force: bool}
+    # the channel full image from the result.
+    # {srpm: path, force: bool, ipacta_rpms: dir, ipa_add: [dnf spec]}
+    # ipacta_rpms and ipa_add are the env-file spellings of --ipacta-rpms
+    # and --add-ipa-package; a nested env needs them here, because only the
+    # spec travels to the VM that runs the inner provider.
     build: Optional[dict] = None
     # nested provider (design doc §3.9): get a VM through a backend, then
     # run the inner provider (default podman) inside it
@@ -143,6 +147,12 @@ class EnvSpec:
     # ssh key the framework uses to reach every host ({type, bits}); the
     # external provider generates it on the master. type is an ssh-keygen -t name.
     framework_key: Optional[dict] = None
+    # let the containers set the clock (CAP_SYS_TIME), which they are
+    # normally denied: a container shares the host's CLOCK_REALTIME, so a
+    # test that runs `date -s` would move the clock of the machine running
+    # ci-freeipa. Only for an env whose podman runs on a throwaway VM --
+    # the podman provider refuses it elsewhere. See podman_provider.py.
+    allow_time_change: bool = False
     raw: dict = field(default_factory=dict, repr=False)
 
     # Defaults mirror ipatests/azure/templates/variables-fedora.yml.
@@ -180,16 +190,28 @@ class EnvSpec:
         if spec.build is not None:
             if not isinstance(spec.build, dict):
                 raise EnvSpecError('build: must be a mapping')
-            known = {'srpm', 'force'}
+            known = {'srpm', 'force', 'ipacta_rpms', 'ipa_add'}
             unknown = set(spec.build) - known
             if unknown:
                 raise EnvSpecError(f'build: unknown keys {sorted(unknown)}')
-            if not spec.build.get('srpm'):
+            add = spec.build.get('ipa_add')
+            if add is not None and not (isinstance(add, list)
+                                        and all(isinstance(x, str)
+                                                for x in add)):
+                raise EnvSpecError('build: ipa_add must be a list of dnf '
+                                   'specs')
+            if spec.build.get('ipacta_rpms'):
+                spec.build['ipacta_rpms'] = os.path.expanduser(
+                    spec.build['ipacta_rpms'])
+            if spec.build.get('srpm'):
+                # the SRPM path is consumed on the control node as an argv
+                # element (no shell), so expand a leading ~ here
+                spec.build['srpm'] = os.path.expanduser(spec.build['srpm'])
+            elif not spec.build.get('ipacta_rpms'):
+                # ipacta_rpms on its own is a CA-backend swap on top of a
+                # dnf IPA source, which needs no SRPM
                 raise EnvSpecError('build: srpm (path to .src.rpm or dir) '
                                    'is required')
-            # the SRPM path is consumed on the control node as an argv
-            # element (no shell), so expand a leading ~ here
-            spec.build['srpm'] = os.path.expanduser(spec.build['srpm'])
         if spec.framework_key is not None:
             fk = spec.framework_key
             if not isinstance(fk, dict):
@@ -199,6 +221,8 @@ class EnvSpec:
                 raise EnvSpecError(f'framework_key: unknown keys {sorted(unknown)}')
             if not isinstance(fk.get('type', 'ed25519'), str):
                 raise EnvSpecError('framework_key: type must be a ssh-keygen -t name')
+        if not isinstance(spec.allow_time_change, bool):
+            raise EnvSpecError('allow_time_change: must be true or false')
         if spec.provider not in ('podman', 'external', 'nested'):
             raise EnvSpecError(f'provider must be podman|external|nested, '
                                f'got {spec.provider!r}')

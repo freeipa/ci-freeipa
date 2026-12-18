@@ -1,0 +1,21 @@
+# Post-quantum service certificates: ML-DSA IPA service keys, RSA CA.
+#
+# Needs FreeIPA >= 4.14 for --ca-key-type mldsa; the Fedora packages are
+# still 4.13.x, so bake the image from a FreeIPA master checkout rather
+# than from the distribution:
+#
+#   scripts/make-srpms.sh ~/freeipa
+#   freeipa-env ensure env/presets/ipacta/pqc-mldsa-services.yaml \
+#       --ipacta-rpms /path/to/ipacta/rpms
+name: ipacta-pqc-mldsa-services
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+resources:
+  client: {memory: 768m, memory-swap: 1024m}
+run:
+  mode: integration
+  tests: [test_integration/test_cert_pqc.py::TestInstallMasterClientMLDSA]

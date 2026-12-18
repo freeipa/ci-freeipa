@@ -40,9 +40,28 @@ ARG PIN_SPECS=
 # the enabled COPR + distro repos).
 ARG IPA_DNF_SPECS=
 
+# ipacta lane: the CA backend is ipacta instead of Dogtag.
+#
+# ipacta provides pki-ca, pki-kra, pki-acme and python3-pki -- what the
+# IPA server packages actually require -- and conflicts with the Dogtag
+# packages that provide the same. Installing it in the same transaction
+# as the IPA packages is all it takes: dnf resolves the CA backend to
+# ipacta and never pulls in Dogtag, nor the tomcat stack beneath it.
+#
+# Installing it afterwards does not work. Removing Dogtag from under an
+# installed freeipa-server takes freeipa-server with it, and ipacta's
+# own /usr/share/tomcat/bin/version.sh is a file conflict with
+# tomcat-common that no erase flag resolves once both are unpacked.
+#
+# images/build.sh --ipacta-rpms DIR fills ipacta-rpms/ in the build
+# context and sets this arg; the directory is empty for every other lane.
+ARG IPACTA_RPMS=
+
 # The build context is prepared by images/build.sh: it contains rpms/
-# with the selected IPA RPMs for the target SHA.
+# with the selected IPA RPMs for the target SHA, and ipacta-rpms/ with
+# the CA backend packages when one was asked for.
 COPY rpms/ /root/rpms/
+COPY ipacta-rpms/ /root/ipacta-rpms/
 
 RUN set -eux; \
     if [ -n "${COPR_REPOS}" ]; then \
@@ -55,12 +74,20 @@ RUN set -eux; \
     if [ -n "${PIN_SPECS}" ]; then \
         dnf -y install ${PIN_SPECS}; \
     fi; \
-    if [ -n "${IPA_DNF_SPECS}" ]; then \
-        dnf -y install ${IPA_DNF_SPECS}; \
-    else \
-        dnf -y install /root/rpms/*.rpm; \
+    ca_backend=; \
+    if [ -n "${IPACTA_RPMS}" ]; then \
+        ca_backend="$(echo /root/ipacta-rpms/*.rpm)"; \
     fi; \
-    rm -rf /root/rpms /var/cache/dnf/*
+    if [ -n "${IPA_DNF_SPECS}" ]; then \
+        dnf -y install ${IPA_DNF_SPECS} ${ca_backend}; \
+    else \
+        dnf -y install /root/rpms/*.rpm ${ca_backend}; \
+    fi; \
+    if [ -n "${IPACTA_RPMS}" ]; then \
+        rpm -q ipacta; \
+        ! rpm -q dogtag-pki-server; \
+    fi; \
+    rm -rf /root/rpms /root/ipacta-rpms /var/cache/dnf/*
 
 # Samba lane (design §3.3): freeipa-server-trust-ad and freeipa-client-samba
 # come from the IPA RPM set; their samba-* dependencies resolve from the

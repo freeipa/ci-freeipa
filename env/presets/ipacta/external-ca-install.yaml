@@ -1,0 +1,14 @@
+# switch an installed ipacta CA to an external CA
+#
+# The channel image needs the ipacta CA backend:
+#   freeipa-env ensure env/presets/ipacta/external-ca-install.yaml \
+#       --ipa-from-distro --ipacta-rpms /path/to/ipacta/rpms
+name: ipacta-external-ca-install
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+run:
+  mode: integration
+  tests: [test_integration/test_external_ca.py::TestExternalCAInstall]

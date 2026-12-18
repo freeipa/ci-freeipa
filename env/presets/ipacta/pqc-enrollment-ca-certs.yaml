@@ -1,0 +1,15 @@
+# Post-quantum certmonger enrollment against an ML-DSA CA, ipacta as CA.
+#
+# Needs FreeIPA >= 4.14 (see pqc-mldsa-ca.yaml for how to bake the image).
+name: ipacta-pqc-enrollment-ca-certs
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+  - {role: replica, name: replica1}
+resources:
+  replica: {memory: 2200m, memory-swap: 3300m}
+run:
+  mode: integration
+  tests: [test_integration/test_cert_pqc.py::TestPQCCertEnrollmentCACerts]
