@@ -414,6 +414,9 @@ class OpenstackBackend(VMBackend):
 
 PRIVATE_PREFIX = '192.168.100'
 OVMF_CODE = '/usr/share/edk2/ovmf/OVMF_CODE.fd'
+# AF_UNIX sockaddr_un.sun_path limit (104 bytes on macOS, 108 on Linux,
+# including the trailing NUL).
+SUN_PATH_MAX = 104
 
 
 def _free_port(kind=socket.SOCK_STREAM) -> int:
@@ -668,6 +671,34 @@ class QemuBackend(VMBackend):
         return os.path.expanduser(
             self.cfg.get('state_dir', '~/.cache/freeipa-ci/qemu'))
 
+    def _hub_sock_fits(self):
+        # priv.sock is 1 byte longer than hub.sock in the same VM dir
+        return len(os.path.join(self._state_dir(), 'freeipa-ci-0123456789',
+                                'priv.sock')) < SUN_PATH_MAX
+
+    def _use_hub(self):
+        """Use the local AF_UNIX learning L2 switch for the private NIC?
+
+        Default ('auto'): prefer the L2 switch whenever unix socket paths fit
+        under SUN_PATH_MAX (avoids QEMU UDP multicast flooding and 208 KiB
+        rmem_default drops), falling back to mcast only when the state_dir is
+        too long and MCAST_OK. Explicit `vm.priv_net: hub|mcast` overrides the
+        choice."""
+        mode = self.cfg.get('priv_net', 'auto')
+        if mode == 'hub':
+            return True
+        if mode == 'mcast':
+            if not MCAST_OK:
+                raise VMBackendError(
+                    'qemu backend: vm.priv_net=mcast requested but UDP '
+                    'multicast is unavailable on this host')
+            return False
+        if mode != 'auto':
+            raise VMBackendError(
+                f'qemu backend: unknown priv_net {mode!r} '
+                '(supported: auto, hub, mcast)')
+        return self._hub_sock_fits() or not MCAST_OK
+
     def _tools(self):
         return [self._qemu(), 'qemu-img']
 
@@ -777,9 +808,7 @@ class QemuBackend(VMBackend):
             if not os.path.isfile(OVMF_CODE):
                 raise VMBackendError(f'{self.name} backend: vm.tpm boots with UEFI '
                                      f'and needs {OVMF_CODE} (dnf install edk2-ovmf)')
-        if not MCAST_OK and \
-                len(os.path.join(self._state_dir(), 'freeipa-ci-0123456789',
-                                 'hub.sock')) >= 104:
+        if self._use_hub() and not self._hub_sock_fits():
             raise VMBackendError(
                 f'{self.name} backend: vm.state_dir is too long for the private '
                 'network\'s unix socket paths; set a shorter vm.state_dir')
@@ -929,22 +958,22 @@ class QemuBackend(VMBackend):
     def _start(self, keys, key, net, c):
         vm_id = c.get('vm_id') or f'freeipa-ci-{uuid.uuid4().hex[:10]}'
         vmdir = os.path.join(self._state_dir(), vm_id)
-        os.makedirs(vmdir, exist_ok=True)  # pre-created by the hub fallback
+        os.makedirs(vmdir, exist_ok=True)  # pre-created by the hub path
         q = {'dir': vmdir, 'pidfile': os.path.join(vmdir, 'qemu.pid'),
              'console': os.path.join(vmdir, 'console.log')}
         disk = os.path.join(vmdir, 'disk.qcow2')
         seed = os.path.join(vmdir, 'seed.iso')
         port = _free_port()
-        # private NIC: one L2 segment shared by this run's VMs — a
-        # multicast socket when the control node supports it, else a
-        # dgram unix socket into the L2 hub (see provision())
-        if MCAST_OK:
-            priv_netdev = f'socket,id=priv,mcast={MCAST_GROUP}:{c["seg"]}'
-        else:
+        # private NIC: one L2 segment shared by this run's VMs — the local
+        # learning L2 switch (AF_UNIX dgram) by default, or UDP multicast when
+        # forced or when state_dir exceeds unix sun_path limits.
+        if 'hub_sock' in c:
             priv_netdev = (
                 f'dgram,id=priv,'
                 f'local.type=unix,local.path={q["dir"]}/priv.sock,'
                 f'remote.type=unix,remote.path={c["hub_sock"]}')
+        else:
+            priv_netdev = f'socket,id=priv,mcast={MCAST_GROUP}:{c["seg"]}'
         try:
             self._seed(vmdir, vm_id, keys, net)
             self._overlay(c, disk)
@@ -961,11 +990,13 @@ class QemuBackend(VMBackend):
                        '-drive', f'file={seed},if=virtio,media=cdrom,readonly=on',
                        # ssh NIC: NAT with a forwarded port on the control node
                        '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22',
-                       '-device', f'virtio-net-pci,netdev=net0,mac={net["mac_ssh"]}',
+                       '-device', (f'virtio-net-pci,netdev=net0,'
+                                   f'mac={net["mac_ssh"]},rx_queue_size=1024'),
                        # private NIC: the segment shared by this run
                        '-netdev', priv_netdev,
                        '-device',
-                       f'virtio-net-pci,netdev=priv,mac={net["mac_priv"]}'])
+                       (f'virtio-net-pci,netdev=priv,mac={net["mac_priv"]},'
+                        'rx_queue_size=1024')])
         except Exception:
             self._stop_swtpm(vmdir)
             shutil.rmtree(vmdir, ignore_errors=True)
@@ -1032,24 +1063,19 @@ class QemuBackend(VMBackend):
         # fallback keys it on this run's own VM directories (an unbound
         # ephemeral port can be picked by two provisioning runs at once,
         # and a reused name would resurrect another run's hub socket).
-        if MCAST_OK:
+        use_hub = self._use_hub()
+        if not use_hub:
             seg = _free_port(socket.SOCK_DGRAM)
             for c in cfgs:
                 c['seg'] = seg
         hub, dirs = None, []
-        if not MCAST_OK:
-            print('== qemu backend: multicast unavailable on this host, '
-                  'using the L2 hub for the private NICs')
-            # qemu's TCP socket netdev is point-to-point, so a chain of
-            # listen/connect pairs cannot put more than two VMs on one
-            # segment. Use the same AF_UNIX dgram hub the krun backend
-            # uses: every VM's dgram netdev sends to and receives from
-            # the hub, which floods each frame to every other peer. The
-            # hub socket, the VM sockets and the qemu.pid files the hub
-            # watches all live under this run's VM directories, whose
-            # uuid names no other run shares or sweeps. qemu's dgram
-            # netdev connects while qemu initializes, so the hub socket
-            # must exist first.
+        if use_hub:
+            # Every VM's dgram netdev sends to and receives from the learning
+            # L2 switch (krunproc.py hub), which forwards unicast directly by
+            # learned MAC and avoids UDP multicast flooding / 208 KiB socket
+            # drops. The switch socket, VM sockets and qemu.pid files all live
+            # under this run's own VM dirs. qemu's dgram netdev connects while
+            # qemu initializes, so the switch socket must exist first.
             ids = [f'freeipa-ci-{uuid.uuid4().hex[:10]}' for _ in cfgs]
             dirs = [os.path.join(self._state_dir(), i) for i in ids]
             for d in dirs:
@@ -1058,19 +1084,22 @@ class QemuBackend(VMBackend):
             for c, i in zip(cfgs, ids):
                 c['hub_sock'] = hub_sock
                 c['vm_id'] = i
-            hub = subprocess.Popen(
-                [sys.executable, KRUNPROC, 'hub', hub_sock,
-                 *[os.path.join(d, 'qemu.pid') for d in dirs]],
-                start_new_session=True)
+            with open(os.path.join(dirs[0], 'hub.log'), 'w') as log:
+                hub = subprocess.Popen(
+                    [sys.executable, KRUNPROC, 'hub', hub_sock,
+                     *[os.path.join(d, 'qemu.pid') for d in dirs]],
+                    start_new_session=True, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=subprocess.STDOUT)
         try:
-            if not MCAST_OK:
+            if use_hub:
                 for _ in range(100):
                     if os.path.exists(hub_sock):
                         break
                     time.sleep(0.05)
                 else:
                     raise VMBackendError(
-                        'qemu backend: the private-network hub did not start')
+                        'qemu backend: the private-network hub did not start '
+                        f'(see {dirs[0]}/hub.log)')
             for net, c in zip(nets, cfgs):
                 handles.append(self._start(keys, key, net, c))
         except Exception:
