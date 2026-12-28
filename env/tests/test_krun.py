@@ -1,3 +1,4 @@
+import errno
 import os
 import shutil
 import socket
@@ -139,3 +140,160 @@ def test_unsupported_options_and_limits_are_refused_before_a_vm_starts():
     with pytest.raises(VMBackendError, match='too long'):
         long._check_krun([{}])
     b._check_krun([{'cpus': 16}])
+
+
+def _eth(dst: bytes, src: bytes, payload: bytes = b'ok') -> bytes:
+    return dst + src + b'\x08\x00' + payload
+
+
+def test_the_hub_learns_macs_and_forwards_unicast_only_to_destination(tmp_path):
+    short = os.path.join(tempfile.gettempdir(),
+                         f'ci-krun-hub-{uuid.uuid4().hex[:8]}')
+    os.mkdir(short)
+    vm = subprocess.Popen(['sleep', '30'])
+    (tmp_path / 'vm.pid').write_text(str(vm.pid))
+    hub = os.path.join(short, 'hub.sock')
+    t = threading.Thread(target=krunproc.hub, args=(hub, [str(tmp_path / 'vm.pid')]),
+                         daemon=True)
+    t.start()
+    try:
+        for _ in range(100):
+            if os.path.exists(hub):
+                break
+            threading.Event().wait(0.05)
+        a, b, c = (_client(short, n, hub) for n in 'abc')
+        mac_a = b'\x52\x54\x00\x00\x00\x01'
+        mac_b = b'\x52\x54\x00\x00\x00\x02'
+        mac_c = b'\x52\x54\x00\x00\x00\x03'
+        bcast = b'\xff' * 6
+        # Broadcast announces each peer's MAC to the learning switch.
+        ann_a = _eth(bcast, mac_a, b'ann-a')
+        ann_b = _eth(bcast, mac_b, b'ann-b')
+        ann_c = _eth(bcast, mac_c, b'ann-c')
+        a.send(ann_a)
+        b.send(ann_b)
+        c.send(ann_c)
+        assert ann_b in _received(a, ann_b)
+        assert ann_c in _received(a, ann_c)
+        assert ann_c in _received(b, ann_c)
+        uni = _eth(mac_b, mac_a, b'unicast-ab')
+        a.send(uni)
+        assert uni in _received(b, uni)
+        # c must NOT receive a unicast frame addressed to b's learned MAC.
+        c.settimeout(0.25)
+        with pytest.raises(socket.timeout):
+            c.recv(100)
+        # Broadcast from a still reaches both b and c.
+        bc = _eth(bcast, mac_a, b'bcast-a')
+        a.send(bc)
+        assert bc in _received(b, bc)
+        assert bc in _received(c, bc)
+    finally:
+        vm.kill()
+        vm.wait()
+    t.join(10)
+    assert not t.is_alive()
+    shutil.rmtree(short, ignore_errors=True)
+
+
+def test_the_hub_keeps_peer_on_transient_send_error(tmp_path, monkeypatch):
+    short = os.path.join(tempfile.gettempdir(),
+                         f'ci-krun-hub-{uuid.uuid4().hex[:8]}')
+    os.mkdir(short)
+    vm = subprocess.Popen(['sleep', '30'])
+    (tmp_path / 'vm.pid').write_text(str(vm.pid))
+    hub = os.path.join(short, 'hub.sock')
+
+    real_socket = socket.socket
+    injected = {'done': False}
+
+    class FlakyDgramSocket(real_socket):
+        def sendto(self, data, address):
+            if not injected['done'] and b'drop-me' in data:
+                injected['done'] = True
+                raise BlockingIOError(errno.EAGAIN, 'Resource temporarily unavailable')
+            return super().sendto(data, address)
+
+    monkeypatch.setattr(krunproc.socket, 'socket', FlakyDgramSocket)
+    t = threading.Thread(target=krunproc.hub, args=(hub, [str(tmp_path / 'vm.pid')]),
+                         daemon=True)
+    t.start()
+    try:
+        for _ in range(100):
+            if os.path.exists(hub):
+                break
+            threading.Event().wait(0.05)
+        a, b = (_client(short, n, hub) for n in 'ab')
+        mac_a = b'\x52\x54\x00\x00\x00\x11'
+        mac_b = b'\x52\x54\x00\x00\x00\x22'
+        bcast = b'\xff' * 6
+        ann_a = _eth(bcast, mac_a, b'hi-a')
+        ann_b = _eth(bcast, mac_b, b'hi-b')
+        a.send(ann_a)
+        b.send(ann_b)
+        assert ann_b in _received(a, ann_b)
+        # First unicast hits EAGAIN; peer b must NOT be evicted.
+        a.send(_eth(mac_b, mac_a, b'drop-me'))
+        after = _eth(mac_b, mac_a, b'still-alive')
+        a.send(after)
+        assert after in _received(b, after)
+        assert injected['done'] is True
+    finally:
+        vm.kill()
+        vm.wait()
+    t.join(10)
+    assert not t.is_alive()
+    shutil.rmtree(short, ignore_errors=True)
+
+
+def test_the_hub_throttles_liveness_checks_while_not_started(tmp_path, monkeypatch):
+    short = os.path.join(tempfile.gettempdir(),
+                         f'ci-krun-hub-{uuid.uuid4().hex[:8]}')
+    os.mkdir(short)
+    dead = tmp_path / 'vm1.pid'
+    dead.write_text('999999')
+    live_pidfile = tmp_path / 'vm2.pid'
+    hub = os.path.join(short, 'hub.sock')
+
+    real_alive = krunproc._alive
+    calls = []
+
+    def counting_alive(pid):
+        calls.append(pid)
+        return real_alive(pid)
+
+    monkeypatch.setattr(krunproc, '_alive', counting_alive)
+    t = threading.Thread(target=krunproc.hub,
+                         args=(hub, [str(dead), str(live_pidfile)]),
+                         daemon=True)
+    t.start()
+    vm = None
+    try:
+        for _ in range(100):
+            if os.path.exists(hub):
+                break
+            threading.Event().wait(0.05)
+        a, b = (_client(short, n, hub) for n in 'ab')
+        b.send(b'hi')
+        for i in range(30):
+            a.send(f'burst-{i}'.encode())
+        assert b'burst-29' in _received(b, b'burst-29')
+        # 31 frames arrived before any VM started; _alive must be throttled,
+        # not invoked once per frame.
+        assert len(calls) <= 2
+        # Now bring up a live VM long enough for the next 1 s tick to mark
+        # `started`, then stop it so the hub exits cleanly.
+        vm = subprocess.Popen(['sleep', '30'])
+        live_pidfile.write_text(str(vm.pid))
+        for _ in range(40):
+            if vm.pid in calls:
+                break
+            threading.Event().wait(0.1)
+        assert vm.pid in calls
+    finally:
+        if vm is not None:
+            vm.kill()
+            vm.wait()
+    t.join(10)
+    assert not t.is_alive()
+    shutil.rmtree(short, ignore_errors=True)

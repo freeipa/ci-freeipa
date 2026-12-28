@@ -7,6 +7,7 @@
 Separate processes because krun_start_enter() takes its process over.
 """
 import ctypes
+import errno
 import json
 import os
 import select
@@ -74,11 +75,12 @@ def vmm(spec_path):
 
 
 def _alive(pid):
-    try:
-        with open(f'/proc/{pid}/cmdline', 'rb') as f:
-            return bool(f.read())      # a zombie has an empty cmdline
-    except OSError:
-        pass          # no /proc (macOS): fall through to ps
+    if os.path.isdir('/proc'):
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                return bool(f.read())      # a zombie has an empty cmdline
+        except OSError:
+            return False
     try:
         p = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='],
                            capture_output=True, text=True)
@@ -87,41 +89,102 @@ def _alive(pid):
     return p.returncode == 0 and not p.stdout.strip().startswith('Z')
 
 
+_TRANSIENT_SEND_ERRNOS = frozenset(
+    e for e in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS) if e is not None
+)
+
+
+def _set_sock_buf(s, opt, sizes=(4 << 20, 1 << 20, 256 << 10)):
+    """Raise a socket buffer to the largest size the kernel permits."""
+    for sz in sizes:
+        try:
+            s.setsockopt(socket.SOL_SOCKET, opt, sz)
+            return
+        except OSError:
+            continue
+
+
+def _drop_peer(peer, peers, mac_table):
+    peers.discard(peer)
+    stale = [m for m, p in mac_table.items() if p == peer]
+    for m in stale:
+        del mac_table[m]
+
+
 def hub(sock_path, pidfiles):
-    """Flood each frame to every other peer seen so far. Exit once a VM in
-    `pidfiles` has started and none is alive any more, or when none starts
-    within 120 s (a failed `up`)."""
+    """Learning L2 switch over AF_UNIX SOCK_DGRAM for the VMs' private NICs.
+
+    Learns unicast source MAC addresses from Ethernet frames (>= 14 bytes) so
+    unicast VM-to-VM traffic goes directly to its destination peer instead of
+    flooding every VM, while broadcast/multicast/unknown-unicast (and short
+    frames) flood to all other known peers. Transient EAGAIN/ENOBUFS on a full
+    peer queue tail-drops the single frame without evicting the live peer.
+
+    Exits once a VM in `pidfiles` has started and none is alive any more, or
+    when none starts within 120 s (a failed `up`)."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+    _set_sock_buf(s, socket.SO_RCVBUF)
+    _set_sock_buf(s, socket.SO_SNDBUF)
     s.bind(sock_path)
-    peers, started, t0 = set(), False, time.time()
+    s.setblocking(False)
+    peers, mac_table, started = set(), {}, False
+    t0 = time.monotonic()
+    last_check = t0 - 1.0
     while True:
-        if select.select([s], [], [], 2)[0]:
-            frame, src = s.recvfrom(65536)
-            if src:
+        ready = select.select([s], [], [], 1.0)[0]
+        now = time.monotonic()
+        if not ready or (now - last_check) >= 1.0:
+            last_check = now
+            pids = []
+            for f in pidfiles:
+                try:
+                    with open(f) as pf:
+                        pids.append(int(pf.read()))
+                except (OSError, ValueError):
+                    pass
+            # `started` needs a live pid, not a readable pidfile: VMs start one
+            # after another, and a pidfile written after its VM died (or left
+            # half-written by a killed qemu) must not end the hub while the
+            # others are still coming up.
+            any_alive = any(map(_alive, pids))
+            if any_alive:
+                started = True
+            if (started and not any_alive) or \
+                    (not started and (now - t0) > 120):
+                try:
+                    os.unlink(sock_path)
+                except FileNotFoundError:
+                    pass
+                return
+        if ready:
+            for _ in range(256):
+                try:
+                    frame, src = s.recvfrom(65536)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                if not src:
+                    continue
                 peers.add(src)
-                for p in list(peers - {src}):
+                targets = None
+                if len(frame) >= 14:
+                    src_mac = frame[6:12]
+                    if (src_mac[0] & 1) == 0:
+                        mac_table[src_mac] = src
+                    dst_mac = frame[0:6]
+                    if (dst_mac[0] & 1) == 0:
+                        target = mac_table.get(dst_mac)
+                        if target and target != src:
+                            targets = (target,)
+                if targets is None:
+                    targets = tuple(p for p in peers if p != src)
+                for p in targets:
                     try:
                         s.sendto(frame, p)
-                    except OSError:
-                        peers.discard(p)
-        pids = []
-        for f in pidfiles:
-            try:
-                with open(f) as pf:
-                    pids.append(int(pf.read()))
-            except (OSError, ValueError):
-                pass
-        # `started` needs a live pid, not a readable pidfile: VMs start one
-        # after another, and a pidfile written after its VM died (or left
-        # half-written by a killed qemu) must not end the hub while the
-        # others are still coming up.
-        if any(map(_alive, pids)):
-            started = True
-        if (started and not any(map(_alive, pids))) or \
-                (not started and time.time() - t0 > 120):
-            os.unlink(sock_path)
-            return
+                    except OSError as e:
+                        if e.errno not in _TRANSIENT_SEND_ERRNOS:
+                            _drop_peer(p, peers, mac_table)
 
 
 if __name__ == '__main__':
