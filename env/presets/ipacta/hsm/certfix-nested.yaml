@@ -1,0 +1,85 @@
+# ipacta on an HSM — TestHSMcertFix, on a qemu VM instead of bare podman.
+#
+# Why this preset exists at all:
+#
+#   TestHSMcertFix expires the system certificates by running
+#   `date -s '+3Years+1day'` on the master (expire_cert_critical in
+#   ipatests/test_integration/test_hsm.py). A container has no clock of
+#   its own — it shares the host's CLOCK_REALTIME, and a time namespace
+#   would not help, because time_namespaces(7) virtualizes only
+#   CLOCK_MONOTONIC and CLOCK_BOOTTIME. So the podman provider drops
+#   CAP_SYS_TIME, `date -s` fails, and ipacta/hsm/certfix.yaml dies in
+#   setup without ever reaching ipa-cert-fix.
+#
+#   Here the containers run inside a throwaway qemu VM, whose clock is
+#   expendable: `allow_time_change: true` keeps CAP_SYS_TIME, the test
+#   moves the guest's clock three years forward, and the control node's
+#   clock is untouched. The podman provider refuses that flag unless it
+#   finds itself in a VM (systemd-detect-virt), so the same flag on a bare
+#   host is an error rather than a surprise.
+#
+# Second blocker, still open: ipacta's `pki-server cert-fix` is a stub
+#   (bin/pki-server, cmd_cert_fix). Confirmed by running this preset on
+#   2026-12-17: the clock moved to 2029 and the test got all the way to
+#   ipa-cert-fix, which found the four expired system certs plus four
+#   extra ones and then died on the stub's argument parser:
+#
+#     pki-server cert-fix: error: unrecognized arguments:
+#       --ldapi-socket /run/slapd-IPA-TEST.socket --cert sslserver
+#       --cert subsystem --cert ca_ocsp_signing --cert ca_audit_signing
+#
+#   So this preset gets the test as far as cert-fix and no further; it is
+#   the reproducer for that work, not a passing job. Dogtag's
+#   implementation to port from:
+#   pki/base/server/python/pki/server/cli/cert.py, class CertFixCLI.
+#
+# The ipacta RPMs and the extra softhsm package come from the spec, not
+# from the command line: only the spec travels to the VM, so --ipacta-rpms
+# and --add-ipa-package would be lost. Put the RPMs under
+# env/generated/ipacta-rpms/ (gitignored, and inside the tree that is
+# rsynced to the VM) before running:
+#
+#   mkdir -p env/generated/ipacta-rpms && cp /path/to/*.rpm $_
+#   env/freeipa-env up  env/presets/ipacta/hsm/certfix-nested.yaml
+#   env/freeipa-env run env/presets/ipacta/hsm/certfix-nested.yaml
+#   env/freeipa-env down env/presets/ipacta/hsm/certfix-nested.yaml
+#
+# Needs /dev/kvm, qemu-system-<arch>, qemu-img and genisoimage/mkisofs/
+# xorriso on the control node.
+
+name: ipacta-hsm-certfix-nested
+domain: ipa.test
+provider: nested
+inner: podman
+dist: 46
+image: freeipa-current
+allow_time_change: true
+build:
+  # Where the RPMs land on the VM. The nested provider runs the inner
+  # `freeipa-env` from <remote_ci>/env (see _remote_cmd), and the whole
+  # tree is rsynced there, so a path relative to the *env* directory is
+  # what resolves: put the RPMs in env/generated/ipacta-rpms here and
+  # name them `generated/ipacta-rpms` below. An absolute path would be
+  # wrong, because the spec is parsed on the control node first and the
+  # VM's root has a different home directory.
+  ipacta_rpms: generated/ipacta-rpms
+  ipa_add: [softhsm]
+vm:
+  backend: qemu
+  count: 1
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  memory: 8192
+  disk: 40G
+# Topology is what the class declares (num_replicas = 0, num_clients = 0),
+# not what the PRCI job allocates.
+hosts:
+  - {role: master, name: master1}
+resources:
+  master: {memory: 3300m, memory-swap: 6600m}
+run:
+  mode: integration
+  setup_dns: true
+  setup_kra: true
+  tests:
+    - test_integration/test_hsm.py::TestHSMcertFix

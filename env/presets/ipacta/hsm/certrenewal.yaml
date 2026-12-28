@@ -1,0 +1,27 @@
+# ipacta on an HSM — TestHSMcertRenewal
+#
+# certmonger-driven renewal of the system certs, with a KRA. The
+# KRA install has to reach the CA signing key through the token
+# rather than extracting it.
+#
+# Topology is what the class declares (num_replicas = 0,
+# num_clients = 0), not what the PRCI job allocates.
+#
+# Needs softhsm in the channel image:
+#   --ipa-from-distro --ipacta-rpms DIR --add-ipa-package softhsm
+
+provider: podman
+name: ipacta-hsm-certrenewal
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+resources:
+  master: {memory: 3300m, memory-swap: 6600m}
+run:
+  mode: integration
+  setup_dns: true
+  setup_kra: true
+  tests:
+    - test_integration/test_hsm.py::TestHSMcertRenewal

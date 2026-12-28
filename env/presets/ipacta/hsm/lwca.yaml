@@ -1,0 +1,28 @@
+# ipacta on an HSM — TestHSMLWCA
+#
+# Lightweight sub-CA keys on the token. The cheapest full HSM
+# install in the suite (num_replicas = 0), and the only class that
+# creates sub-CA keys, which is a separate signing path from the host
+# authority's.
+#
+# Topology is what the class declares (num_replicas = 0,
+# num_clients = 0), not what the PRCI job allocates.
+#
+# Needs softhsm in the channel image:
+#   --ipa-from-distro --ipacta-rpms DIR --add-ipa-package softhsm
+
+provider: podman
+name: ipacta-hsm-lwca
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+resources:
+  master: {memory: 3300m, memory-swap: 6600m}
+run:
+  mode: integration
+  setup_dns: true
+  setup_kra: false
+  tests:
+    - test_integration/test_hsm.py::TestHSMLWCA

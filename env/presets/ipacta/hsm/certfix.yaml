@@ -1,0 +1,38 @@
+# ipacta on an HSM — TestHSMcertFix
+#
+# NOTE: this preset cannot pass under podman. TestHSMcertFix expires the
+# certificates with `date -s '+3Years+1day'`, and a container shares the
+# host's CLOCK_REALTIME, so the provider drops CAP_SYS_TIME and setup
+# fails before ipa-cert-fix ever runs. Use certfix-nested.yaml, which
+# runs the same env inside a qemu VM whose clock is expendable.
+#
+# Behind that, pki-server cert-fix is still a stub that prints advice
+# and exits 0 (and rejects the --cert/--ldapi-socket ipa-cert-fix
+# passes), so the test needs that implementation too.
+#
+# pki-server cert-fix against a token-resident CA key. ipa-cert-fix
+# renews the expired system certs; under an HSM install all of them
+# but sslserver live on the token, so every delete/import has to be
+# token-qualified.
+#
+# Topology is what the class declares (num_replicas = 0,
+# num_clients = 0), not what the PRCI job allocates.
+#
+# Needs softhsm in the channel image:
+#   --ipa-from-distro --ipacta-rpms DIR --add-ipa-package softhsm
+
+provider: podman
+name: ipacta-hsm-certfix
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+resources:
+  master: {memory: 3300m, memory-swap: 6600m}
+run:
+  mode: integration
+  setup_dns: true
+  setup_kra: true
+  tests:
+    - test_integration/test_hsm.py::TestHSMcertFix

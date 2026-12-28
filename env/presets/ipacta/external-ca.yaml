@@ -1,0 +1,19 @@
+# ipacta CA signed by an external CA
+#
+# The channel image needs the ipacta CA backend:
+#   freeipa-env ensure env/presets/ipacta/external-ca.yaml \
+#       --ipa-from-distro --ipacta-rpms /path/to/ipacta/rpms
+name: ipacta-external-ca
+domain: ipa.test
+dist: 46
+image: freeipa-current
+hosts:
+  - {role: master, name: master1}
+  - {role: replica, name: replica1}
+  - {role: client, name: client1}
+resources:
+  replica: {memory: 2200m, memory-swap: 3300m}
+  client: {memory: 768m, memory-swap: 1024m}
+run:
+  mode: integration
+  tests: [test_integration/test_external_ca.py::TestExternalCA]

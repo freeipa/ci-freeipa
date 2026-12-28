@@ -82,6 +82,13 @@
 #   --add-ipa-package SPEC
 #                     Extra dnf spec added to that default list (repeatable),
 #                     so the list never has to be copied.
+#   --ipacta-rpms DIR Directory with the ipacta RPMs. Bakes the ipacta CA
+#                     backend into the full image instead of Dogtag: the
+#                     Dogtag and tomcat packages are removed and these RPMs
+#                     installed in their place (see images/full/Dockerfile).
+#                     Combines with any IPA source mode (--ipa-from-distro,
+#                     --ipa-from-copr, --srpm, --rpms), because it only
+#                     replaces the CA backend, not the IPA itself.
 #   --distarch ARCH   Target architecture, e.g. aarch64; passed to the
 #                     container tool as --platform. Default: none (build for
 #                     the host platform).
@@ -96,6 +103,7 @@
 set -euo pipefail
 
 RPMS=
+IPACTA_RPMS=
 RPMS_OUT=
 BUILD_ONLY=0
 SRPM=
@@ -127,6 +135,7 @@ DISTARCH=
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --rpms) RPMS="$2"; shift 2 ;;
+        --ipacta-rpms) IPACTA_RPMS="$2"; shift 2 ;;
         --rpms-out) RPMS_OUT="$2"; shift 2 ;;
         --build-only) BUILD_ONLY=1; shift ;;
         --srpm) SRPM="$2"; shift 2 ;;
@@ -378,6 +387,25 @@ if [[ -n "$RPMS_OUT" ]]; then
 fi
 [[ "$BUILD_ONLY" == "1" ]] && exit 0
 
+# --- the ipacta CA backend, when asked for -----------------------------------
+# Always provide the directory: the Dockerfile's `COPY ipacta-rpms/` needs a
+# source even when the lane bakes Dogtag.
+mkdir -p "$WORK/ipacta-rpms"
+if [[ -n "$IPACTA_RPMS" ]]; then
+    if [[ ! -d "$IPACTA_RPMS" ]]; then
+        echo "--ipacta-rpms: not a directory: $IPACTA_RPMS" >&2
+        exit 1
+    fi
+    find "$IPACTA_RPMS" -name '*.rpm' ! -name '*debuginfo*' \
+        ! -name '*debugsource*' -exec cp {} "$WORK/ipacta-rpms/" \;
+    if ! compgen -G "$WORK/ipacta-rpms/*.rpm" >/dev/null; then
+        echo "--ipacta-rpms: no RPMs found under $IPACTA_RPMS" >&2
+        exit 1
+    fi
+    echo "==> CA backend: ipacta"
+    ls "$WORK/ipacta-rpms"
+fi
+
 # --- build the full image ----------------------------------------------------
 echo "==> Building full image $FULL_IMAGE"
 cp "$SCRIPT_DIR/full/Dockerfile" "$WORK/"
@@ -391,6 +419,8 @@ ARGS+=(--label "org.freeipa-ci.built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 [[ -n "$DISTARCH" ]] && ARGS+=(--label "org.freeipa-ci.arch=$DISTARCH")
 [[ -n "$COPR_REPOS" ]] && ARGS+=(--label "org.freeipa-ci.copr=$COPR_REPOS")
 [[ -n "$IPA_FROM" ]] && ARGS+=(--label "org.freeipa-ci.ipa-packages=$IPA_PACKAGES")
+[[ -n "$IPACTA_RPMS" ]] && ARGS+=(--label "org.freeipa-ci.ca-backend=ipacta")
+[[ -n "$IPACTA_RPMS" ]] && ARGS+=(--build-arg "IPACTA_RPMS=1")
 [[ -n "$PINS" ]] && ARGS+=(--build-arg "PIN_SPECS=$PINS")
 [[ -n "$COPR_REPOS" ]] && ARGS+=(--build-arg "COPR_REPOS=$COPR_REPOS")
 if [[ -n "$IPA_FROM" ]]; then
