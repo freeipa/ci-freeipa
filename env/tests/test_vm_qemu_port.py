@@ -249,6 +249,20 @@ def test_terminate_only_unlinks_this_vms_own_private_socket(tmp_path):
     assert (other / 'hub.sock').exists()
 
 
+def test_priv_net_prefers_hub_and_falls_back_to_mcast_on_long_state_dir(monkeypatch):
+    from freeipa_env import vmbackend as vb
+    monkeypatch.setattr(vb, 'MCAST_OK', True)
+    assert backend(state_dir='/tmp/q')._use_hub() is True
+    assert backend(state_dir='/tmp/' + 'x' * 90)._use_hub() is False
+    assert backend(state_dir='/tmp/q', priv_net='mcast')._use_hub() is False
+    assert backend(state_dir='/tmp/q', priv_net='hub')._use_hub() is True
+    with pytest.raises(VMBackendError, match='unknown priv_net'):
+        backend(priv_net='tap')._use_hub()
+    monkeypatch.setattr(vb, 'MCAST_OK', False)
+    with pytest.raises(VMBackendError, match='multicast is unavailable'):
+        backend(priv_net='mcast')._use_hub()
+
+
 # ---------------------------------------------------------------- _qemu_pid()
 _real_open = open
 
