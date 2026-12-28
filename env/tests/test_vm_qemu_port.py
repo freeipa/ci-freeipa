@@ -8,7 +8,7 @@ import pytest
 from freeipa_env import checker
 from freeipa_env.envspec import EnvSpec
 from freeipa_env.vmbackend import (QemuBackend, VMBackendError, VMHandle,
-                                   _qemu_pid, _qemu_pid_ps)
+                                   _kill_pid, _qemu_pid, _qemu_pid_ps)
 
 PRESETS = os.path.join(os.path.dirname(__file__), '..', 'presets')
 
@@ -237,7 +237,7 @@ def test_terminate_only_unlinks_this_vms_own_private_socket(tmp_path):
     (other / 'hub.sock').write_text('')         # ... and its hub socket
     mine = tmp_path / 'qemu' / 'freeipa-ci-mine'
     mine.mkdir(parents=True)
-    for f in ('qemu.pid', 'priv.sock', 'swtpm.sock'):
+    for f in ('qemu.pid', 'priv.sock', 'passt.sock', 'passt.pid', 'swtpm.sock'):
         (mine / f).write_text('')
     handle = VMHandle(host='127.0.0.1', port=2222, id='freeipa-ci-mine',
                       meta={'qemu': {'dir': str(mine),
@@ -245,6 +245,8 @@ def test_terminate_only_unlinks_this_vms_own_private_socket(tmp_path):
                                      'console': str(mine / 'console.log')}})
     b.terminate(handle)
     assert not (mine / 'priv.sock').exists()
+    assert not (mine / 'passt.sock').exists()
+    assert not (mine / 'passt.pid').exists()
     assert (other / 'priv.sock').exists()
     assert (other / 'hub.sock').exists()
 
@@ -261,6 +263,48 @@ def test_priv_net_prefers_hub_and_falls_back_to_mcast_on_long_state_dir(monkeypa
     monkeypatch.setattr(vb, 'MCAST_OK', False)
     with pytest.raises(VMBackendError, match='multicast is unavailable'):
         backend(priv_net='mcast')._use_hub()
+
+
+def test_net0_netdev_prefers_passt_on_linux_and_falls_back_to_slirp(monkeypatch, tmp_path):
+    monkeypatch.setattr('sys.platform', 'linux')
+    monkeypatch.setattr('shutil.which', lambda c: '/usr/bin/passt' if c == 'passt' else None)
+    b = backend()
+    monkeypatch.setattr(b, '_start_passt',
+                        lambda d, p: f'stream,id=net0,server=off,addr.type=unix,addr.path={d}/passt.sock')
+    assert b._net0_netdev('/tmp/v', 2222).startswith('stream,id=net0,')
+    # Explicit slirp skips passt
+    assert backend(user_net='slirp')._net0_netdev('/tmp/v', 2222) == \
+        'user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22'
+    # Auto falls back to slirp if passt fails to start (e.g. restricted container)
+    def boom(d, p):
+        raise VMBackendError('passt blocked')
+    monkeypatch.setattr(b, '_start_passt', boom)
+    assert b._net0_netdev('/tmp/v', 2222) == \
+        'user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22'
+    # Explicit passt surfaces the error
+    b_strict = backend(user_net='passt')
+    monkeypatch.setattr(b_strict, '_start_passt', boom)
+    with pytest.raises(VMBackendError, match='passt blocked'):
+        b_strict._net0_netdev('/tmp/v', 2222)
+    # macOS uses slirp
+    monkeypatch.setattr('sys.platform', 'darwin')
+    assert backend()._net0_netdev('/tmp/v', 2222) == \
+        'user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22'
+
+
+def test_kill_pid_sends_sigterm_and_ignores_missing_or_bad_pidfiles(monkeypatch, tmp_path):
+    import signal
+    sent = []
+    monkeypatch.setattr('os.kill', lambda pid, sig: sent.append((pid, sig)))
+    pf = tmp_path / 'helper.pid'
+    pf.write_text('12345\n')
+    _kill_pid(str(pf))
+    assert sent == [(12345, signal.SIGTERM)]
+    # Missing or malformed pidfile is ignored
+    _kill_pid(str(tmp_path / 'absent.pid'))
+    pf.write_text('not-a-pid')
+    _kill_pid(str(pf))
+    assert sent == [(12345, signal.SIGTERM)]
 
 
 # ---------------------------------------------------------------- _qemu_pid()
