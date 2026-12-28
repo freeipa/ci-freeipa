@@ -598,6 +598,15 @@ def live_qemu_vms(state_dir: str = '~/.cache/freeipa-ci/qemu') -> dict:
     return found
 
 
+def _kill_pid(pidfile: str) -> None:
+    """Send SIGTERM to the PID recorded in `pidfile`, if present and alive."""
+    try:
+        with open(pidfile) as f:
+            os.kill(int(f.read().strip()), signal.SIGTERM)
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        pass
+
+
 def stop_qemu(pid: int, grace: int = 30):
     os.kill(pid, signal.SIGTERM)
     deadline = time.time() + grace
@@ -665,7 +674,8 @@ class QemuBackend(VMBackend):
     """
     name = 'qemu'
     _VM_FILES = ('disk.qcow2', 'seed.iso', 'user-data', 'meta-data', 'qemu.pid',
-                 'swtpm.pid', 'swtpm.sock', 'priv.sock')
+                 'swtpm.pid', 'swtpm.sock', 'passt.pid', 'passt.sock',
+                 'priv.sock')
 
     def _state_dir(self):
         return os.path.expanduser(
@@ -698,6 +708,14 @@ class QemuBackend(VMBackend):
                 f'qemu backend: unknown priv_net {mode!r} '
                 '(supported: auto, hub, mcast)')
         return self._hub_sock_fits() or not MCAST_OK
+
+    def _user_net_mode(self):
+        mode = self.cfg.get('user_net', 'auto')
+        if mode not in ('auto', 'passt', 'slirp'):
+            raise VMBackendError(
+                f'qemu backend: unknown user_net {mode!r} '
+                '(supported: auto, passt, slirp)')
+        return mode
 
     def _tools(self):
         return [self._qemu(), 'qemu-img']
@@ -808,6 +826,10 @@ class QemuBackend(VMBackend):
             if not os.path.isfile(OVMF_CODE):
                 raise VMBackendError(f'{self.name} backend: vm.tpm boots with UEFI '
                                      f'and needs {OVMF_CODE} (dnf install edk2-ovmf)')
+        if self._user_net_mode() == 'passt' and not shutil.which('passt'):
+            raise VMBackendError(
+                f'{self.name} backend: vm.user_net=passt needs passt '
+                '(dnf install passt)')
         if self._use_hub() and not self._hub_sock_fits():
             raise VMBackendError(
                 f'{self.name} backend: vm.state_dir is too long for the private '
@@ -948,12 +970,56 @@ class QemuBackend(VMBackend):
                 '-device', 'tpm-crb,tpmdev=tpm0', '-bios', OVMF_CODE]
 
     def _stop_swtpm(self, vmdir):
-        try:
-            with open(os.path.join(vmdir, 'swtpm.pid')) as f:
-                os.kill(int(f.read().strip()), signal.SIGTERM)
-        except (FileNotFoundError, ProcessLookupError, ValueError):
-            pass
+        _kill_pid(os.path.join(vmdir, 'swtpm.pid'))
         shutil.rmtree(os.path.join(vmdir, 'tpm'), ignore_errors=True)
+
+    def _start_passt(self, vmdir, port) -> str:
+        """Start a one-off passt daemon for net0 (external/SSH NIC) and return
+        the QEMU `-netdev stream,...` argument. Automatically exits when QEMU
+        closes the socket."""
+        sock = os.path.join(vmdir, 'passt.sock')
+        pidfile = os.path.join(vmdir, 'passt.pid')
+        logfile = os.path.join(vmdir, 'passt.log')
+        self._run(['passt', '--one-off', '--quiet',
+                   '--socket', sock, '--pid', pidfile, '--log-file', logfile,
+                   '-a', '10.0.2.15', '-n', '24', '-g', '10.0.2.2',
+                   '-t', f'127.0.0.1/{port}:22'])
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.05)
+        else:
+            self._stop_passt(vmdir)
+            raise VMBackendError('qemu backend: passt did not create its socket')
+        return f'stream,id=net0,server=off,addr.type=unix,addr.path={sock}'
+
+    def _stop_passt(self, vmdir):
+        _kill_pid(os.path.join(vmdir, 'passt.pid'))
+
+    def _net0_netdev(self, vmdir, port) -> str:
+        """Build the `-netdev` spec for the external/SSH NIC (`net0`):
+        prefer passt on Linux (offloads TCP/IP out of QEMU's main event loop)
+        when available and socket path fits; otherwise fall back to SLIRP."""
+        mode = self._user_net_mode()
+        slirp = f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22'
+        if mode == 'slirp':
+            return slirp
+        sock = os.path.join(vmdir, 'passt.sock')
+        can_passt = (sys.platform == 'linux' and shutil.which('passt')
+                     and len(sock) < SUN_PATH_MAX)
+        if not can_passt:
+            if mode == 'passt':
+                raise VMBackendError(
+                    'qemu backend: vm.user_net=passt requires Linux, passt, '
+                    'and a state_dir short enough for passt.sock')
+            return slirp
+        try:
+            return self._start_passt(vmdir, port)
+        except VMBackendError as e:
+            if mode == 'passt':
+                raise
+            print(f'== qemu backend: passt unavailable ({e}), falling back to slirp')
+            return slirp
 
     def _start(self, keys, key, net, c):
         vm_id = c.get('vm_id') or f'freeipa-ci-{uuid.uuid4().hex[:10]}'
@@ -977,6 +1043,7 @@ class QemuBackend(VMBackend):
         try:
             self._seed(vmdir, vm_id, keys, net)
             self._overlay(c, disk)
+            net0_netdev = self._net0_netdev(vmdir, port)
             self._run([self._qemu(), '-name', vm_id,
                        *self._qemu_system_args(),
                        '-smp', str(c.get('cpus', 4)),
@@ -988,8 +1055,8 @@ class QemuBackend(VMBackend):
                        '-serial', f'file:{q["console"]}',
                        '-drive', f'file={disk},if=virtio,format=qcow2',
                        '-drive', f'file={seed},if=virtio,media=cdrom,readonly=on',
-                       # ssh NIC: NAT with a forwarded port on the control node
-                       '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22',
+                       # ssh/egress NIC: passt (when available) or SLIRP
+                       '-netdev', net0_netdev,
                        '-device', (f'virtio-net-pci,netdev=net0,'
                                    f'mac={net["mac_ssh"]},rx_queue_size=1024'),
                        # private NIC: the segment shared by this run
@@ -998,6 +1065,7 @@ class QemuBackend(VMBackend):
                        (f'virtio-net-pci,netdev=priv,mac={net["mac_priv"]},'
                         'rx_queue_size=1024')])
         except Exception:
+            self._stop_passt(vmdir)
             self._stop_swtpm(vmdir)
             shutil.rmtree(vmdir, ignore_errors=True)
             raise
@@ -1124,6 +1192,7 @@ class QemuBackend(VMBackend):
         pid = _qemu_pid(q['pidfile'], handle.id)
         if pid:
             stop_qemu(pid)
+        self._stop_passt(q['dir'])
         self._stop_swtpm(q['dir'])
         # the VM's private-NIC socket (non-multicast fallback) is priv.sock
         # in its own directory, removed with the rest; the hub process exits
